@@ -14,6 +14,7 @@ use crate::database::Database;
 use crate::diagnostics::{run_doctor, CheckSeverity};
 use crate::ingestion::run_fail_open_ingest;
 use crate::logging;
+use crate::opportunities::render_tool_blueprint;
 use crate::privacy::contains_sensitive_material;
 use crate::providers::common::resolve_binary_path;
 use crate::providers::registry::ProviderRegistry;
@@ -130,8 +131,24 @@ pub enum Commands {
         no_refresh: bool,
     },
 
-    /// List or update candidate opportunity hypotheses.
+    /// List or update recommended tools and opportunity hypotheses.
     Opportunities(OpportunitiesArgs),
+
+    /// Generate an agent-ready Markdown tool blueprint for a recommended opportunity.
+    Blueprint {
+        /// Opportunity ID from `tracepoint opportunities` (e.g. opp_...).
+        id: String,
+
+        /// Optional file path to save the Markdown blueprint.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Inspect, export, or delete local Tracepoint data (`location`, `stats`, `export`, `delete`).
+    Data {
+        #[command(subcommand)]
+        action: DataAction,
+    },
 
     /// Run deterministic observation, pattern, and opportunity analysis on stored events.
     Analyze,
@@ -170,6 +187,26 @@ pub enum Commands {
         /// Marker flag identifying Tracepoint-managed hook commands.
         #[arg(long, hide = true)]
         managed_by: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DataAction {
+    /// Print exact local file and directory paths used by Tracepoint.
+    Location,
+    /// Show record counts, storage size, and per-provider statistics.
+    Stats,
+    /// Export privacy-safe aggregated patterns, opportunities, and stats as JSON (no raw prompts/events).
+    Export {
+        /// Optional output file path (prints JSON to stdout when omitted).
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Permanently delete all local Tracepoint database files, reports, and configuration.
+    Delete {
+        /// Required explicit confirmation flag to permanently delete all local Tracepoint data.
+        #[arg(long)]
+        confirm_delete_all_data: bool,
     },
 }
 
@@ -276,6 +313,8 @@ pub fn execute(cli: Cli) -> Result<()> {
             no_refresh,
         } => cmd_patterns(&paths, include_noise, observation_type, no_refresh),
         Commands::Opportunities(args) => cmd_opportunities(&paths, args),
+        Commands::Blueprint { id, output } => cmd_blueprint(&paths, &id, output.as_deref()),
+        Commands::Data { action } => cmd_data(&paths, action),
         Commands::Analyze => cmd_analyze(&paths),
         Commands::Cleanup { dry_run } => cmd_cleanup(&paths, dry_run),
         Commands::Purge {
@@ -320,17 +359,17 @@ fn cmd_providers(action: ProvidersAction) -> Result<()> {
             println!("Supported Local Provider Adapters (Group A & B)");
             println!("-----------------------------------------------");
             println!(
-                "{:<14} {:<24} {:<16} {:<6} {}",
-                "ID", "NAME", "STATUS", "GROUP", "INTEGRATION"
+                "{:<14} {:<24} {:<15} {:<16} {}",
+                "ID", "NAME", "STATUS", "VERIFICATION", "INTEGRATION"
             );
             for adapter in registry.all() {
                 let cap = adapter.capabilities();
                 println!(
-                    "{:<14} {:<24} {:<16} {:<6} {}",
+                    "{:<14} {:<24} {:<15} {:<16} {}",
                     cap.provider_id,
                     cap.display_name,
                     cap.status.as_str(),
-                    cap.group,
+                    "synthetic-only",
                     cap.integration_method
                 );
             }
@@ -988,6 +1027,20 @@ fn cmd_opportunities(paths: &TracepointPaths, args: OpportunitiesArgs) -> Result
             opp.id, opp.status, opp.confidence, opp.title
         );
         println!("  Problem:                 {}", ev.recurring_problem);
+        if !ev.recommended_tool_proposal.is_empty() {
+            let kind = if ev.recommended_tool_kind.is_empty() {
+                "tool"
+            } else {
+                ev.recommended_tool_kind.as_str()
+            };
+            println!(
+                "  Recommended tool ({}): {}",
+                kind, ev.recommended_tool_proposal
+            );
+        }
+        if !ev.personal_workflow_benefit.is_empty() {
+            println!("  Workflow speedup:        {}", ev.personal_workflow_benefit);
+        }
         println!(
             "  Frequency:               {} obs | {} sessions | {} days | {} project(s)",
             ev.observation_count, ev.session_count, ev.day_count, ev.project_count
@@ -997,9 +1050,128 @@ fn cmd_opportunities(paths: &TracepointPaths, args: OpportunitiesArgs) -> Result
         println!("  What remains uncertain:  {}", ev.what_remains_uncertain);
         println!("  Why not worth building:  {}", ev.why_not_worth_building);
         println!("  Market demand:           {}", ev.market_demand_notice);
+        println!("  Build brief:             tracepoint blueprint {}", opp.id);
     }
 
     Ok(())
+}
+
+fn cmd_blueprint(paths: &TracepointPaths, id: &str, output: Option<&Path>) -> Result<()> {
+    let config = AppConfig::load_or_default(paths)?;
+    let mut db = Database::open(&paths.db_file)?;
+    let _ = run_full_analysis(&mut db, &config)?;
+    let Some(opp) = db.get_opportunity(id)? else {
+        bail!(
+            "Opportunity '{}' not found. Run `tracepoint opportunities` to list available IDs.",
+            id
+        );
+    };
+    let md = render_tool_blueprint(&opp);
+    if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(out_path, &md)
+            .with_context(|| format!("Failed to write blueprint to {}", out_path.display()))?;
+        eprintln!("Saved tool blueprint to {}", out_path.display());
+    }
+    print!("{}", md);
+    Ok(())
+}
+
+fn cmd_data(paths: &TracepointPaths, action: DataAction) -> Result<()> {
+    match action {
+        DataAction::Location => {
+            println!("Tracepoint Local Data Locations");
+            println!("-------------------------------");
+            println!("Home directory: {}", paths.root_dir.display());
+            println!("Config file:    {}", paths.config_file.display());
+            println!("SQLite DB:      {}", paths.db_file.display());
+            println!("Reports dir:    {}", paths.reports_dir.display());
+            println!("Backups dir:    {}", paths.backups_dir.display());
+            Ok(())
+        }
+        DataAction::Stats => {
+            if !paths.db_file.exists() {
+                println!(
+                    "Database not initialized yet ({}). Run `tracepoint init`.",
+                    paths.db_file.display()
+                );
+                return Ok(());
+            }
+            let db = Database::open(&paths.db_file)?;
+            let stats = db.stats()?;
+            let events = db.list_events(None)?;
+            let mut by_provider: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for ev in &events {
+                *by_provider.entry(ev.provider.clone()).or_default() += 1;
+            }
+            println!("Tracepoint Local Data Stats");
+            println!("---------------------------");
+            println!(
+                "Database file: {} ({}, schema v{})",
+                paths.db_file.display(),
+                format_bytes(file_size_bytes(&paths.db_file)),
+                stats.schema_version
+            );
+            println!("Sessions:      {}", stats.sessions_count);
+            println!("Events:        {}", stats.events_count);
+            println!("Observations:  {}", stats.observations_count);
+            println!("Patterns:      {}", stats.patterns_count);
+            println!("Opportunities: {}", stats.opportunities_count);
+            if !by_provider.is_empty() {
+                println!("By provider:");
+                for (prov, cnt) in by_provider {
+                    println!("  - {:<14} {} event(s)", prov, cnt);
+                }
+            }
+            Ok(())
+        }
+        DataAction::Export { output } => {
+            let config = AppConfig::load_or_default(paths)?;
+            let mut db = Database::open(&paths.db_file)?;
+            let _ = run_full_analysis(&mut db, &config)?;
+            let stats = db.stats()?;
+            let patterns = db.list_patterns(false)?;
+            let opportunities = db.list_opportunities(None)?;
+
+            let payload = serde_json::json!({
+                "export_version": 1,
+                "exported_at": Utc::now().to_rfc3339(),
+                "privacy_notice": "Contains only sanitized aggregate patterns and tool/opportunity summaries. Zero raw prompts, responses, source code, or file paths.",
+                "stats": {
+                    "schema_version": stats.schema_version,
+                    "sessions": stats.sessions_count,
+                    "events": stats.events_count,
+                    "observations": stats.observations_count,
+                    "patterns": stats.patterns_count,
+                    "opportunities": stats.opportunities_count,
+                },
+                "patterns": patterns,
+                "opportunities": opportunities,
+            });
+            let json_text = format!("{}\n", serde_json::to_string_pretty(&payload)?);
+            if let Some(out_path) = output {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(&out_path, &json_text)
+                    .with_context(|| format!("Failed to write export to {}", out_path.display()))?;
+                println!("Exported sanitized summary JSON to {}", out_path.display());
+            } else {
+                print!("{}", json_text);
+            }
+            Ok(())
+        }
+        DataAction::Delete {
+            confirm_delete_all_data,
+        } => cmd_purge(paths, confirm_delete_all_data),
+    }
 }
 
 fn cmd_cleanup(paths: &TracepointPaths, dry_run: bool) -> Result<()> {

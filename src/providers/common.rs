@@ -240,6 +240,55 @@ pub fn extract_canonical_tool_signals(
     (category, provider_event_id)
 }
 
+/// Attaches privacy-safe transient prompt signals (including semantic Action × Subject
+/// workflow signatures) to event metadata without persisting any raw prompt text.
+pub fn attach_prompt_signals(
+    prompt_text: &str,
+    salt: &str,
+    event_meta: &mut Map<String, Value>,
+    discriminator: &mut String,
+) {
+    let signals = crate::privacy::classify_prompt_transient(prompt_text, salt);
+    event_meta.insert(
+        "task_category".to_string(),
+        Value::String(signals.task_category.to_string()),
+    );
+    event_meta.insert(
+        "task_action".to_string(),
+        Value::String(signals.task_action.to_string()),
+    );
+    event_meta.insert(
+        "task_subject".to_string(),
+        Value::String(signals.task_subject.to_string()),
+    );
+    if signals.workflow_signature != "none" {
+        event_meta.insert(
+            "workflow_signature".to_string(),
+            Value::String(signals.workflow_signature),
+        );
+    }
+    if signals.style_preference != "none" {
+        event_meta.insert(
+            "style_preference".to_string(),
+            Value::String(signals.style_preference.to_string()),
+        );
+    }
+    event_meta.insert(
+        "correction_signal".to_string(),
+        Value::String(signals.correction_signal.to_string()),
+    );
+    event_meta.insert(
+        "intent_fingerprint".to_string(),
+        Value::String(signals.intent_fingerprint.clone()),
+    );
+    event_meta.insert(
+        "length_bucket".to_string(),
+        Value::String(signals.length_bucket.to_string()),
+    );
+    discriminator.push(':');
+    discriminator.push_str(&signals.intent_fingerprint);
+}
+
 /// Extracts transient error text from a JSON Value without persisting it.
 pub fn extract_transient_error_text(
     primary: Option<&Value>,

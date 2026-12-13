@@ -1,65 +1,66 @@
 # Tracepoint Architecture
 
-Tracepoint is a standalone, single-binary Rust CLI backed by an embedded SQLite database (`rusqlite` with bundled `libsqlite3`). It runs with zero background daemons, zero network requests, and zero LLM or embedding dependencies.
+Tracepoint is a **provider-agnostic, standalone Rust CLI** backed by an embedded SQLite database (`rusqlite` with bundled `libsqlite3`). It runs 100% locally with zero background daemons, zero network calls, and zero LLM or embedding dependencies in the core engine.
 
 ## High-Level Data Flow
 
 ```text
-Claude Code / Gemini CLI hook event (JSON on stdin)
+Supported Local AI Coding Agents
+(Claude Code · Codex · Antigravity · Gemini CLI · Cursor · Windsurf/Devin Local ·
+ Copilot CLI · Kiro · OpenCode · Cline · Continue CLI · Pi)
         │
-        ▼
-┌──────────────────────────────┐
-│ Provider Adapter             │  src/providers/{claude,gemini}/
-│ - Schema-specific parsing    │  Ignores transcripts & raw responses
-│ - Closed-vocab classification│  Discards raw text immediately in memory
-└──────────────┬───────────────┘
+        ▼  Native hooks / executable scripts / JS-TS plugins
+┌──────────────────────────────────────┐
+│ Provider Adapter (ProviderAdapter)   │  src/providers/<provider>/
+│ - Schema-specific parsing            │  Ignores transcripts & raw responses
+│ - Transient Action × Subject & tool  │  Discards raw text immediately in memory
+│   classification into canonical v2   │
+└──────────────┬───────────────────────┘
                │
                ▼
-┌──────────────────────────────┐
-│ Privacy Guard                │  src/privacy/
-│ - Salted project/session IDs │  Allowlisted keys & scalar identifiers only
-│ - Secret & path rejection    │
-└──────────────┬───────────────┘
+┌──────────────────────────────────────┐
+│ Privacy Guard & Deduplication        │  src/privacy/ & src/ingestion/deduplication.rs
+│ - Salted IDs (`proj_*`, `sess_*`)    │  Allowlisted scalar metadata only
+│ - Exact replay + cross-surface guard │  Separates runtime vs host vs surface
+└──────────────┬───────────────────────┘
                │
                ▼
-┌──────────────────────────────┐
-│ Fail-Open SQLite Ingestion   │  src/ingestion/ & src/database/
-│ - WAL + 5s busy timeout      │  Always exits 0; respects provider stdout
-└──────────────┬───────────────┘
+┌──────────────────────────────────────┐
+│ Fail-Open SQLite Ingestion (v2)      │  src/ingestion/ & src/database/
+│ - WAL + 5s busy timeout              │  Always exits 0; exact stdout contract
+└──────────────┬───────────────────────┘
                │
-               ▼  (on-demand via `analyze`, `patterns`, `opportunities`, `report`)
-┌──────────────────────────────┐
-│ Deterministic Analysis       │  src/analysis/, src/patterns/, src/opportunities/
-│ - Observations (observed vs  │  Repeated failures, retry loops, workflows,
-│   inferred)                  │  corrections, workarounds, cross-project scope
-│ - Noise filtering            │
-│ - Threshold-gated hypotheses │  Always notes external demand is unvalidated
-└──────────────┬───────────────┘
+               ▼  (on-demand via `analyze`, `patterns`, `opportunities`, `report`, `blueprint`)
+┌──────────────────────────────────────┐
+│ Deterministic Analysis & Blueprints  │  src/analysis/, src/patterns/, src/opportunities/
+│ - Failures, retry loops, workflows   │  Cross-provider & cross-project attribution
+│ - Semantic Action × Subject intents  │  Concrete CLI/Skill/Automation tool proposals
+│ - Privacy-safe `blueprint` export    │  Hand-off to user's own coding agent
+└──────────────┬───────────────────────┘
                │
                ▼
-┌──────────────────────────────┐
-│ Weekly Markdown Report       │  src/reports/
-│ - Saved under ~/.tracepoint/ │  Primary MVP interface
-└──────────────────────────────┘
+┌──────────────────────────────────────┐
+│ Reports, Data Controls & Agent Skill │  src/reports/, skills/tracepoint/SKILL.md
+│ - Weekly Markdown reports            │  User-approved build loop with active agent
+└──────────────────────────────────────┘
 ```
 
 ## Module Layout
 
-- `src/cli/` — `clap` command definitions and user-facing command handlers (`init`, `setup`, `uninstall`, `status`, `doctor`, `report`, `patterns`, `opportunities`, `analyze`, `cleanup`, `purge`, `ingest`).
-- `src/config/` — Local directory resolution (`~/.tracepoint` or `$TRACEPOINT_HOME`), `config.toml` persistence, retention & threshold defaults, and local salt generation.
-- `src/database/` — SQLite connection management (WAL mode, foreign keys, busy timeout), versioned SQL migrations (`src/database/migrations/`), and domain models (`src/database/models/`).
-- `src/privacy/` — Transient in-memory classifiers, salted hashing (`SHA-256`), secret/path detection, and the defense-in-depth `sanitize_metadata_map` guard.
-- `src/providers/` — Independent Claude Code and Gemini CLI hook adapters plus backup-first, idempotent configuration management (`src/providers/setup.rs`).
-- `src/ingestion/` — Bounded stdin reading (2 MiB cap), fail-open error isolation, and strict provider stdout contract enforcement.
-- `src/analysis/` — Deterministic per-session observation rules (`repeated_failure`, `retry_loop`, `recurring_workflow`, `repeated_correction`, `possible_workaround`, `api_turn_failure`).
-- `src/patterns/` — Cross-session / cross-day / cross-project aggregation, scope classification, confidence scoring, and noise filtering.
-- `src/opportunities/` — Evidence-threshold evaluation, structured 8-point opportunity narratives, and dismissal resurfacing protection.
-- `src/reports/` — Concise 6-section weekly Markdown report generation and report archive lookup.
-- `src/retention/` — Retention enforcement (`events`, `observations`, orphaned sessions) and explicit data purge.
-- `src/diagnostics/` — `tracepoint doctor` health, integrity, configuration, executable, permission, and privacy hygiene checks.
+- `src/cli/` — `clap` CLI covering `init`, `providers` (`list|detect|status`), `setup`, `uninstall`, `test`, `status`, `doctor`, `analyze`, `patterns`, `opportunities`, `blueprint`, `report`, `data` (`location|stats|export|delete`), `cleanup`, `purge`, and fail-open `ingest`.
+- `src/config/` — Local directory layout (`~/.tracepoint` or `$TRACEPOINT_HOME`), `config.toml`, retention & threshold defaults, and per-installation `local_salt`.
+- `src/database/` — SQLite connection management (WAL, foreign keys, 5s busy timeout), transactional forward migrations (`v001_initial.sql`, `v002_multi_provider.sql`), and domain models.
+- `src/privacy/` — Transient in-memory classifiers (`task_category`, `task_action`, `task_subject`, `workflow_signature`, `correction_signal`, canonical tool categories, command families, file groups, error classes), salted SHA-256 hashing, and the defense-in-depth `sanitize_metadata_map` guard.
+- `src/providers/` — Versioned `ProviderAdapter` trait (`traits.rs`), declarative capabilities (`capabilities.rs`), registry (`registry.rs`), shared low-level helpers (`common.rs`), and 12 independent provider adapters.
+- `src/ingestion/` — Canonical v2 `EventEnvelope` (`envelope.rs`), exact + cross-surface deduplication (`deduplication.rs`), bounded 2 MiB stdin reader, and fail-open execution.
+- `src/analysis/` — Deterministic per-session rules: repeated failures, retry loops, recurring workflows, repeated corrections, possible workarounds, API failures, semantic task intents (`recurring_task_intent`), and multi-step workflow loops (`workflow_sequence`).
+- `src/patterns/` — Cross-provider & cross-project aggregation, per-provider observation counts, scope classification, confidence scoring, and noise filtering.
+- `src/opportunities/` — Evidence-gated tool/automation recommendations (primary: personal workflow speedup; secondary: optional product hypothesis with mandatory market-demand disclaimer), dismissal protection, and Markdown `blueprint` generation.
+- `src/reports/` — Concise 6-section Weekly Markdown Report with provider comparison tables and cross-provider pattern attribution.
+- `src/retention/` & `src/diagnostics/` — Bounded retention cleanup, explicit purge, and `tracepoint doctor` integrity/privacy checks.
+- `skills/tracepoint/SKILL.md` — Portable agent skill allowing Claude Code, Gemini CLI, Codex, or Antigravity to review local Tracepoint evidence and build approved tools.
 
-## Reliability & Performance Design
+## Future Extension Boundaries
 
-- **Fail-open hook path:** Even on malformed JSON, empty stdin, CLI flag mismatch, or an unavailable database, `tracepoint ingest` logs diagnostics only to `stderr` (when enabled), emits the provider's expected `stdout` response, and exits with status `0`.
-- **No background daemon:** Hooks run in-process for a few milliseconds, write one small SQLite transaction in WAL mode, and exit.
-- **No analysis on the hot hook path:** Pattern aggregation and opportunity scoring run on demand during `report`, `patterns`, `opportunities`, or `analyze` so hook execution stays well below the 100 ms target.
+- **Local MCP Server (planned, not in MVP):** Will expose read-only aggregate patterns, opportunities, and blueprints from Core without granting raw event or prompt access.
+- **Optional Cloud Intelligence (future, strictly opt-in):** Local Core never depends on any remote service; any future deep semantic or market research layer will consume only user-selected, sanitized exports from `tracepoint data export`.

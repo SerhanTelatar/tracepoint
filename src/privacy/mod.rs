@@ -17,10 +17,14 @@ use std::sync::OnceLock;
 use crate::config::hex_encode;
 
 /// Privacy-preserving signals derived transiently in memory from a user prompt.
-/// Contains zero raw prompt substrings.
+/// Contains zero raw prompt substrings — only closed-vocabulary enums and salted hashes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptSignals {
     pub task_category: &'static str,
+    pub task_action: &'static str,
+    pub task_subject: &'static str,
+    pub workflow_signature: String,
+    pub style_preference: &'static str,
     pub correction_signal: &'static str,
     pub intent_fingerprint: String,
     pub length_bucket: &'static str,
@@ -132,13 +136,29 @@ pub fn classify_prompt_transient(prompt: &str, salt: &str) -> PromptSignals {
     let scrubbed = strip_code_and_literals(prompt).to_ascii_lowercase();
 
     let correction_signal = detect_correction_signal(&scrubbed);
+    let style_preference = detect_style_preference(&scrubbed);
     let (task_category, domain_tags) = detect_task_and_tags(&scrubbed);
+    let task_action = detect_task_action(&scrubbed);
+    let task_subject = detect_task_subject(&scrubbed);
+    let workflow_signature = if task_action != "unknown" && task_subject != "general" {
+        format!("{}_{}", task_action, task_subject)
+    } else if task_subject != "general" {
+        format!("work_{}", task_subject)
+    } else {
+        "none".to_string()
+    };
 
     let mut hasher = Sha256::new();
-    hasher.update(b"tracepoint:intent:v1:");
+    hasher.update(b"tracepoint:intent:v2:");
     hasher.update(salt.as_bytes());
     hasher.update(b":");
     hasher.update(task_category.as_bytes());
+    hasher.update(b":");
+    hasher.update(task_action.as_bytes());
+    hasher.update(b":");
+    hasher.update(task_subject.as_bytes());
+    hasher.update(b":");
+    hasher.update(style_preference.as_bytes());
     hasher.update(b":");
     hasher.update(correction_signal.as_bytes());
     for tag in domain_tags.iter().take(4) {
@@ -150,10 +170,308 @@ pub fn classify_prompt_transient(prompt: &str, salt: &str) -> PromptSignals {
 
     PromptSignals {
         task_category,
+        task_action,
+        task_subject,
+        workflow_signature,
+        style_preference,
         correction_signal,
         intent_fingerprint,
         length_bucket,
     }
+}
+
+/// Detects recurring developer communication or agent-behavior instructions
+/// (e.g., asking an agent to keep responses concise or avoid unrelated edits)
+/// using a strictly closed vocabulary. Raw prompt text is discarded immediately.
+fn detect_style_preference(text: &str) -> &'static str {
+    const CONCISE_PHRASES: &[&str] = &[
+        "kısa cevap",
+        "kisa cevap",
+        "kısa yaz",
+        "kisa yaz",
+        "kısa tut",
+        "kisa tut",
+        "özet yaz",
+        "ozet yaz",
+        "uzun yazma",
+        "uzatma",
+        "be concise",
+        "keep it short",
+        "keep it brief",
+        "shorter response",
+        "too verbose",
+        "too long",
+        "reply briefly",
+        "concise answer",
+    ];
+    const CODE_ONLY_PHRASES: &[&str] = &[
+        "sadece kod",
+        "sadece diff",
+        "açıklama yapma",
+        "aciklama yapma",
+        "code only",
+        "only code",
+        "just the code",
+        "no explanation",
+        "skip explanation",
+    ];
+    const RESTRICT_SCOPE_PHRASES: &[&str] = &[
+        "başka yere dokunma",
+        "baska yere dokunma",
+        "ilgisiz yerleri değiştirme",
+        "ilgisiz yerleri degistirme",
+        "sadece bu dosyayı",
+        "sadece bu dosyayi",
+        "fazla dokunma",
+        "don't touch other",
+        "do not touch other",
+        "only change",
+        "minimal diff",
+        "stop refactoring",
+        "do not modify unrelated",
+    ];
+    const ASK_FIRST_PHRASES: &[&str] = &[
+        "önce sor",
+        "once sor",
+        "onay al",
+        "önce plan",
+        "once plan",
+        "ask before",
+        "plan first",
+        "don't edit yet",
+        "confirm first",
+    ];
+    const TURKISH_PREF_PHRASES: &[&str] = &[
+        "türkçe cevap",
+        "turkce cevap",
+        "türkçe yaz",
+        "turkce yaz",
+        "reply in turkish",
+        "respond in turkish",
+        "answer in turkish",
+    ];
+
+    if CONCISE_PHRASES.iter().any(|p| text.contains(p)) {
+        return "prefer_concise_output";
+    }
+    if CODE_ONLY_PHRASES.iter().any(|p| text.contains(p)) {
+        return "prefer_code_only";
+    }
+    if RESTRICT_SCOPE_PHRASES.iter().any(|p| text.contains(p)) {
+        return "restrict_unrelated_edits";
+    }
+    if ASK_FIRST_PHRASES.iter().any(|p| text.contains(p)) {
+        return "prefer_ask_before_edit";
+    }
+    if TURKISH_PREF_PHRASES.iter().any(|p| text.contains(p)) {
+        return "prefer_turkish_response";
+    }
+    "none"
+}
+
+/// Detects the developer's high-level action verb from a scrubbed prompt (closed vocabulary).
+/// Supports both English and common Turkish developer phrasing transiently in memory.
+fn detect_task_action(text: &str) -> &'static str {
+    let rules: &[(&'static str, &[&str])] = &[
+        (
+            "verify",
+            &[
+                "verify", "check ", "inspect", "validate", "audit", "regression", "screenshot",
+                "visual check", "review ", "kontrol et", "doğrula", "dogrula", "incele",
+                "karşılaştır", "karsilastir",
+            ],
+        ),
+        (
+            "fix",
+            &[
+                "fix", "resolve", "solve", "repair", "debug", "broken", "failing", "still fail",
+                "troubleshoot", "düzelt", "duzelt", "çöz", "coz", "hata", "bozuk",
+            ],
+        ),
+        (
+            "generate",
+            &[
+                "generate", "scaffold", "create ", "write tests", "add tests", "boilerplate",
+                "template", "örnek", "ornek", "üret", "uret", "oluştur", "olustur",
+            ],
+        ),
+        (
+            "document",
+            &[
+                "document", "documentation", "readme", "openapi", "swagger", "changelog",
+                "api docs", "doküman", "dokuman", "belgele",
+            ],
+        ),
+        (
+            "configure",
+            &[
+                "configure", "config", "setup", "set up", "install", "env ", "environment",
+                "ayar", "yapılandır", "yapilandir", "kurulum",
+            ],
+        ),
+        (
+            "automate",
+            &[
+                "automate", "automation", "pipeline", "workflow", "ci/cd", "github actions",
+                "script", "cron", "otomatik", "otomasyon",
+            ],
+        ),
+        (
+            "migrate",
+            &[
+                "migrate", "migration", "upgrade", "schema change", "convert", "port ",
+                "taşı", "tasi", "geçiş", "gecis",
+            ],
+        ),
+        (
+            "collect_analyze",
+            &[
+                "scrape", "collect", "ingest", "extract", "parse", "dataset", "etl",
+                "veri topla", "analiz et",
+            ],
+        ),
+        (
+            "refactor",
+            &[
+                "refactor", "clean up", "cleanup", "restructure", "simplify", "deduplicate",
+                "yeniden düzenle", "sadeleştir",
+            ],
+        ),
+        (
+            "compare",
+            &[
+                "compare", "alternative", "benchmark", "versus", " vs ", "fark", "kıyasla",
+            ],
+        ),
+    ];
+
+    let mut best = "unknown";
+    let mut best_score = 0usize;
+    for (action, keywords) in rules {
+        let score = keywords.iter().filter(|kw| text.contains(**kw)).count();
+        if score > best_score {
+            best_score = score;
+            best = *action;
+        }
+    }
+    best
+}
+
+/// Detects the concrete technical subject/domain from a scrubbed prompt (closed vocabulary).
+fn detect_task_subject(text: &str) -> &'static str {
+    let rules: &[(&'static str, &[&str])] = &[
+        (
+            "ui_layout",
+            &[
+                "ui ", " ui", "screen", "layout", "css", "responsive", "viewport", "mobile ui",
+                "frontend", "component", "design", "ekran", "tasarım", "tasarim", "arayüz",
+                "arayuz",
+            ],
+        ),
+        (
+            "api_docs",
+            &[
+                "api doc", "openapi", "swagger", "endpoint doc", "postman", "request example",
+                "api doküman", "api dokuman",
+            ],
+        ),
+        (
+            "api_client",
+            &[
+                "endpoint", "webhook", "graphql", "rest api", "http client", "api integration",
+                "api entegrasyon",
+            ],
+        ),
+        (
+            "integration_tests",
+            &[
+                "integration test", "e2e", "end-to-end", "playwright", "cypress", "qa ",
+                " qa", "regression test", "entegrasyon test",
+            ],
+        ),
+        (
+            "unit_tests",
+            &[
+                "unit test", "pytest", "jest", "vitest", "cargo test", "go test", "test suite",
+                "failing test", "testler", "birim test",
+            ],
+        ),
+        (
+            "dependency_conflict",
+            &[
+                "dependency", "dependencies", "lockfile", "package.json", "cargo.toml",
+                "version conflict", "peer dep", "npm install", "pip install", "bağımlılık",
+                "bagimlilik",
+            ],
+        ),
+        (
+            "local_env",
+            &[
+                "local env", ".env", "docker compose", "localhost", "port ", "environment variable",
+                "setup local", "ortam", "yerel kurulum",
+            ],
+        ),
+        (
+            "db_schema",
+            &[
+                "migration", "schema", "sqlite", "postgres", "mysql", "prisma", "sql ",
+                "database", "veritabanı", "veritabani",
+            ],
+        ),
+        (
+            "ci_deploy",
+            &[
+                "deploy", "deployment", "github actions", "ci ", "docker", "kubernetes", "k8s",
+                "terraform", "release", "yayınla", "yayinla",
+            ],
+        ),
+        (
+            "auth_security",
+            &[
+                "oauth", "jwt", "auth", "rbac", "cors", "csrf", "permission", "security",
+                "güvenlik", "guvenlik", "yetki",
+            ],
+        ),
+        (
+            "data_pipeline",
+            &[
+                "data pipeline", "dataset", "etl", "scraping", "crawler", "data source",
+                "veri toplama", "veri kaynağı", "veri kaynagi",
+            ],
+        ),
+        (
+            "mcp_plugin",
+            &[
+                "mcp", "skill.md", "plugin", "extension", "hook", "agent architecture",
+                "subagent",
+            ],
+        ),
+        (
+            "git_workflow",
+            &[
+                "rebase", "merge conflict", "cherry-pick", "pull request", "git branch",
+                "git hook",
+            ],
+        ),
+        (
+            "performance_profiling",
+            &[
+                "latency", "benchmark", "memory leak", "slow query", "bottleneck", "profil",
+                "performans", "yavaş", "yavas",
+            ],
+        ),
+    ];
+
+    let mut best = "general";
+    let mut best_score = 0usize;
+    for (subject, keywords) in rules {
+        let score = keywords.iter().filter(|kw| text.contains(**kw)).count();
+        if score > best_score {
+            best_score = score;
+            best = *subject;
+        }
+    }
+    best
 }
 
 fn strip_code_and_literals(input: &str) -> String {
@@ -191,6 +509,18 @@ fn detect_correction_signal(text: &str) -> &'static str {
         "failed again",
         "still getting",
         "still fails",
+        "hala hata",
+        "hâlâ hata",
+        "aynı hata",
+        "ayni hata",
+        "çalışmıyor",
+        "calismiyor",
+        "olmadı",
+        "olmadi",
+        "yine patladı",
+        "yine patladi",
+        "yine hata",
+        "tekrar dene",
     ];
     const CORRECTION_PHRASES: &[&str] = &[
         "not quite",
@@ -208,6 +538,19 @@ fn detect_correction_signal(text: &str) -> &'static str {
         "actually,",
         "wait,",
         "no, ",
+        "bozuldu",
+        "bozmuşsun",
+        "bozmussun",
+        "bozup dur",
+        "tekrar boz",
+        "geri al",
+        "eski haline",
+        "kaymış",
+        "kaymis",
+        "yanlış dosya",
+        "yanlis dosya",
+        "bunu istemedim",
+        "istikrar",
     ];
     const ERROR_FOLLOWUP_PHRASES: &[&str] = &[
         "fix this error",
@@ -222,6 +565,13 @@ fn detect_correction_signal(text: &str) -> &'static str {
         "type error",
         "test failed",
         "tests failed",
+        "hata veriyor",
+        "hata aldım",
+        "hata aldim",
+        "derleme hatası",
+        "derleme hatasi",
+        "test patladı",
+        "testler geçmiyor",
     ];
 
     if RETRY_PHRASES.iter().any(|p| text.contains(p)) {
@@ -743,6 +1093,10 @@ const ALLOWED_METADATA_KEYS: &[&str] = &[
     "reason",
     "permission_mode",
     "task_category",
+    "task_action",
+    "task_subject",
+    "workflow_signature",
+    "style_preference",
     "correction_signal",
     "intent_fingerprint",
     "length_bucket",

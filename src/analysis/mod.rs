@@ -99,6 +99,10 @@ pub fn detect_observations(
             &mut observations,
         );
         detect_api_turn_failures(session_id, project_id, provider, &sess_events, &mut observations);
+        detect_semantic_task_intents(session_id, project_id, provider, &sess_events, &mut observations);
+        detect_workflow_sequences(session_id, project_id, provider, &sess_events, &mut observations);
+        detect_style_instructions(session_id, project_id, provider, &sess_events, &mut observations);
+        detect_edit_thrash_loops(session_id, project_id, provider, &sess_events, &mut observations);
     }
 
     observations
@@ -587,4 +591,343 @@ fn detect_api_turn_failures(
             summary,
         });
     }
+}
+
+/// G. Semantic task intents (transient Action × Subject workflow signatures extracted
+/// from prompts without ever persisting raw prompt text).
+fn detect_semantic_task_intents(
+    session_id: &str,
+    project_id: &str,
+    provider: &str,
+    events: &[&EventRecord],
+    out: &mut Vec<ObservationRecord>,
+) {
+    let mut grouped: BTreeMap<String, Vec<&EventRecord>> = BTreeMap::new();
+    let had_failure = events.iter().any(|e| e.event_type == "tool_failed");
+
+    for ev in events {
+        if ev.event_type != "prompt_submitted" {
+            continue;
+        }
+        let meta = parse_meta(ev);
+        if let Some(sig) = meta_str(&meta, "workflow_signature") {
+            if sig != "none" && !sig.is_empty() {
+                grouped.entry(sig.to_string()).or_default().push(ev);
+            }
+        }
+    }
+
+    for (sig, evs) in grouped {
+        let had_correction = evs.iter().any(|e| {
+            let m = parse_meta(e);
+            meta_str(&m, "correction_signal").is_some_and(|c| c != "none")
+        });
+        let fingerprint = make_fingerprint("recurring_task_intent", "intent", &sig);
+        let id = make_observation_id(&fingerprint, session_id, "task_intent");
+        let timestamp = evs.last().map(|e| e.timestamp.clone()).unwrap_or_default();
+        let supporting_event_ids = evs.iter().map(|e| e.id.clone()).collect();
+        let strength = match (evs.len() >= 2, had_failure || had_correction) {
+            (true, true) => 0.88,
+            (false, true) => 0.78,
+            (true, false) => 0.72,
+            (false, false) => 0.64,
+        };
+        let friction_note = if had_failure || had_correction {
+            " (accompanied by tool failures or correction turns)"
+        } else {
+            ""
+        };
+        let summary = format!(
+            "Inferred recurring developer task '{}' across {} prompt(s) in session{} [raw prompt discarded]",
+            sig,
+            evs.len(),
+            friction_note
+        );
+        out.push(ObservationRecord {
+            id,
+            observation_type: "recurring_task_intent".to_string(),
+            category: sig,
+            fingerprint,
+            session_id: session_id.to_string(),
+            project_id: project_id.to_string(),
+            provider: provider.to_string(),
+            timestamp,
+            evidence_strength: strength,
+            basis: ObservationBasis::Inferred.as_str().to_string(),
+            supporting_event_ids,
+            summary,
+        });
+    }
+}
+
+/// H. Observable multi-step workflow loops combining prompts + tool categories.
+fn detect_workflow_sequences(
+    session_id: &str,
+    project_id: &str,
+    provider: &str,
+    events: &[&EventRecord],
+    out: &mut Vec<ObservationRecord>,
+) {
+    let mut has_ui_prompt = false;
+    let mut has_api_doc_prompt = false;
+    let mut has_env_dep_prompt = false;
+    let mut has_correction_prompt = false;
+    let mut file_writes = 0usize;
+    let mut test_failures = 0usize;
+    let mut test_runs = 0usize;
+    let mut browser_checks = 0usize;
+    let mut shell_failures = 0usize;
+    let mut supporting: Vec<String> = Vec::new();
+    let last_ts = events.last().map(|e| e.timestamp.clone()).unwrap_or_default();
+
+    for ev in events {
+        let meta = parse_meta(ev);
+        if ev.event_type == "prompt_submitted" {
+            let subj = meta_str(&meta, "task_subject").unwrap_or("general");
+            if subj == "ui_layout" {
+                has_ui_prompt = true;
+                supporting.push(ev.id.clone());
+            } else if matches!(subj, "api_docs" | "api_client") {
+                has_api_doc_prompt = true;
+                supporting.push(ev.id.clone());
+            } else if matches!(subj, "local_env" | "dependency_conflict") {
+                has_env_dep_prompt = true;
+                supporting.push(ev.id.clone());
+            }
+            if meta_str(&meta, "correction_signal").is_some_and(|c| c != "none") {
+                has_correction_prompt = true;
+            }
+        } else {
+            let cat = ev
+                .tool_category
+                .as_deref()
+                .map(crate::database::models::CanonicalToolCategory::normalize_legacy)
+                .unwrap_or("other");
+            if cat == "file_write" && matches!(ev.event_type.as_str(), "tool_succeeded" | "tool_failed") {
+                file_writes += 1;
+                supporting.push(ev.id.clone());
+            } else if cat == "test_execution" {
+                test_runs += 1;
+                if ev.event_type == "tool_failed" {
+                    test_failures += 1;
+                    supporting.push(ev.id.clone());
+                }
+            } else if cat == "browser_interaction" {
+                browser_checks += 1;
+                supporting.push(ev.id.clone());
+            } else if cat == "shell_execution" && ev.event_type == "tool_failed" {
+                shell_failures += 1;
+                supporting.push(ev.id.clone());
+            }
+        }
+    }
+
+    let mut sequences: Vec<(&str, f64, String)> = Vec::new();
+    if has_ui_prompt && (file_writes >= 1 || browser_checks >= 1) && (browser_checks >= 1 || has_correction_prompt) {
+        sequences.push((
+            "ui_edit_verify_loop",
+            0.80,
+            "Inferred UI edit-and-verify loop (UI prompt + file edits / browser checks or corrections)".to_string(),
+        ));
+    }
+    if file_writes >= 2 && test_failures >= 1 && test_runs >= 2 {
+        sequences.push((
+            "edit_test_fix_loop",
+            0.84,
+            format!(
+                "Observed edit-test-fix cycle ({} file edits, {} test runs, {} test failure(s))",
+                file_writes, test_runs, test_failures
+            ),
+        ));
+    }
+    if has_api_doc_prompt && file_writes >= 1 {
+        sequences.push((
+            "api_doc_sync_loop",
+            0.74,
+            "Inferred API/documentation update cycle (API docs prompt + file edits)".to_string(),
+        ));
+    }
+    if has_env_dep_prompt && shell_failures >= 1 {
+        sequences.push((
+            "env_dependency_troubleshoot_loop",
+            0.80,
+            format!(
+                "Inferred local environment/dependency troubleshooting loop ({} shell failure(s))",
+                shell_failures
+            ),
+        ));
+    }
+
+    for (seq_name, strength, summary) in sequences {
+        let fingerprint = make_fingerprint("workflow_sequence", "sequence", seq_name);
+        let id = make_observation_id(&fingerprint, session_id, seq_name);
+        out.push(ObservationRecord {
+            id,
+            observation_type: "workflow_sequence".to_string(),
+            category: seq_name.to_string(),
+            fingerprint,
+            session_id: session_id.to_string(),
+            project_id: project_id.to_string(),
+            provider: provider.to_string(),
+            timestamp: last_ts.clone(),
+            evidence_strength: strength,
+            basis: ObservationBasis::Inferred.as_str().to_string(),
+            supporting_event_ids: supporting.iter().take(12).cloned().collect(),
+            summary,
+        });
+    }
+}
+
+/// I. Repeated communication / agent-behavior style instructions (e.g. repeatedly
+/// telling Claude to be concise or avoid unrelated edits).
+fn detect_style_instructions(
+    session_id: &str,
+    project_id: &str,
+    provider: &str,
+    events: &[&EventRecord],
+    out: &mut Vec<ObservationRecord>,
+) {
+    let mut grouped: BTreeMap<String, Vec<&EventRecord>> = BTreeMap::new();
+    for ev in events {
+        if ev.event_type != "prompt_submitted" {
+            continue;
+        }
+        let meta = parse_meta(ev);
+        if let Some(pref) = meta_str(&meta, "style_preference") {
+            if pref != "none" && !pref.is_empty() {
+                grouped.entry(pref.to_string()).or_default().push(ev);
+            }
+        }
+    }
+
+    for (pref, evs) in grouped {
+        let fingerprint = make_fingerprint("repeated_style_instruction", "style", &pref);
+        let id = make_observation_id(&fingerprint, session_id, "style");
+        let timestamp = evs.last().map(|e| e.timestamp.clone()).unwrap_or_default();
+        let supporting_event_ids = evs.iter().map(|e| e.id.clone()).collect();
+        let strength = if evs.len() >= 2 { 0.85 } else { 0.72 };
+        let summary = format!(
+            "Inferred repeated agent instruction '{}' ({} prompt(s) in session; candidate for global rule file)",
+            pref,
+            evs.len()
+        );
+        out.push(ObservationRecord {
+            id,
+            observation_type: "repeated_style_instruction".to_string(),
+            category: pref,
+            fingerprint,
+            session_id: session_id.to_string(),
+            project_id: project_id.to_string(),
+            provider: provider.to_string(),
+            timestamp,
+            evidence_strength: strength,
+            basis: ObservationBasis::Inferred.as_str().to_string(),
+            supporting_event_ids,
+            summary,
+        });
+    }
+}
+
+/// J. Edit-thrash / regression instability loops (repeated file writes on the same
+/// file group accompanied by correction/revert/regression prompts).
+fn detect_edit_thrash_loops(
+    session_id: &str,
+    project_id: &str,
+    provider: &str,
+    events: &[&EventRecord],
+    out: &mut Vec<ObservationRecord>,
+) {
+    let mut writes_by_group: BTreeMap<String, Vec<&EventRecord>> = BTreeMap::new();
+    let mut total_writes = 0usize;
+    let mut correction_events: Vec<&EventRecord> = Vec::new();
+    let mut has_output_correction = false;
+    let mut has_ui_context = false;
+
+    for ev in events {
+        let meta = parse_meta(ev);
+        if ev.event_type == "prompt_submitted" {
+            let corr = meta_str(&meta, "correction_signal").unwrap_or("none");
+            if corr != "none" {
+                correction_events.push(ev);
+                if corr == "output_correction" {
+                    has_output_correction = true;
+                }
+            }
+            if meta_str(&meta, "task_subject") == Some("ui_layout") {
+                has_ui_context = true;
+            }
+        } else {
+            let cat = ev
+                .tool_category
+                .as_deref()
+                .map(crate::database::models::CanonicalToolCategory::normalize_legacy)
+                .unwrap_or("other");
+            if cat == "file_write"
+                && matches!(ev.event_type.as_str(), "tool_succeeded" | "tool_failed")
+            {
+                total_writes += 1;
+                let group = meta_str(&meta, "file_group").unwrap_or("other").to_string();
+                if matches!(group.as_str(), "web_markup" | "typescript" | "javascript")
+                    && has_ui_context
+                {
+                    has_ui_context = true;
+                }
+                writes_by_group.entry(group).or_default().push(ev);
+            }
+        }
+    }
+
+    // Require concrete thrash evidence: >= 3 file writes in the session AND at least one
+    // explicit output correction (or >= 2 correction prompts).
+    if total_writes < 3 || (!has_output_correction && correction_events.len() < 2) {
+        return;
+    }
+
+    let dominant_group = writes_by_group
+        .iter()
+        .max_by_key(|(_, v)| v.len())
+        .map(|(k, _)| k.as_str())
+        .unwrap_or("other");
+
+    let category = if has_ui_context {
+        "ui_design_thrash".to_string()
+    } else {
+        format!("code_edit_thrash:{}", dominant_group)
+    };
+
+    let fingerprint = make_fingerprint("edit_thrash_loop", "thrash", &category);
+    let id = make_observation_id(&fingerprint, session_id, "thrash");
+    let timestamp = events.last().map(|e| e.timestamp.clone()).unwrap_or_default();
+
+    let mut supporting: Vec<String> = correction_events.iter().map(|e| e.id.clone()).collect();
+    if let Some(group_writes) = writes_by_group.get(dominant_group) {
+        supporting.extend(group_writes.iter().take(8).map(|e| e.id.clone()));
+    }
+
+    let strength = if total_writes >= 5 && correction_events.len() >= 2 {
+        0.90
+    } else {
+        0.78
+    };
+    let summary = format!(
+        "Inferred edit-thrash / regression loop '{}' ({} file writes + {} correction/revert prompt(s) in session)",
+        category,
+        total_writes,
+        correction_events.len()
+    );
+
+    out.push(ObservationRecord {
+        id,
+        observation_type: "edit_thrash_loop".to_string(),
+        category,
+        fingerprint,
+        session_id: session_id.to_string(),
+        project_id: project_id.to_string(),
+        provider: provider.to_string(),
+        timestamp,
+        evidence_strength: strength,
+        basis: ObservationBasis::Inferred.as_str().to_string(),
+        supporting_event_ids: supporting,
+        summary,
+    });
 }

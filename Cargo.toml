@@ -2,10 +2,10 @@
 name = "tracepoint"
 version = "0.1.0"
 edition = "2021"
-description = "Local-first development intelligence tool that identifies recurring workflow friction from Claude Code and Gemini CLI hooks."
+description = "Local-first, provider-agnostic development intelligence CLI that detects recurring tasks and workflow friction across AI coding agents and recommends concrete tools, skills, and automations."
 license = "Apache-2.0"
 readme = "README.md"
-repository = "https://github.com/tracepoint/tracepoint"
+repository = "https://github.com/SerhanTelatar/tracepoint"
 keywords = ["cli", "developer-tools", "sqlite", "local-first", "privacy"]
 categories = ["command-line-utilities", "development-tools"]
 

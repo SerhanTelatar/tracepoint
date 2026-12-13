@@ -20,15 +20,16 @@ use crate::ingestion::deduplication::compute_exact_dedup_key;
 use crate::ingestion::envelope::{EventEnvelope, CANONICAL_ENVELOPE_VERSION};
 use crate::privacy::{
     canonical_category_for_command_family, classify_error_transient,
-    classify_file_group_transient, classify_prompt_transient, classify_shell_command_transient,
-    hash_project_id, hash_session_id, hash_turn_id, sanitize_metadata_map,
+    classify_file_group_transient, classify_shell_command_transient, hash_project_id,
+    hash_session_id, hash_turn_id, sanitize_metadata_map,
 };
 use crate::providers::capabilities::{
     EventSupport, ProviderCapabilities, StdoutContract, SupportStatus,
 };
 use crate::providers::common::{
-    binary_in_path, create_config_backup, extract_binary_from_command, format_ingest_command,
-    is_managed_command, normalize_rfc3339_or_now, read_json_object_safe, write_json_atomically,
+    attach_prompt_signals, binary_in_path, create_config_backup, extract_binary_from_command,
+    format_ingest_command, is_managed_command, normalize_rfc3339_or_now, read_json_object_safe,
+    write_json_atomically,
 };
 use crate::providers::traits::{
     DetectionResult, InstallPlan, ProviderAdapter, ProviderInstallStatus, SetupReport,
@@ -126,25 +127,7 @@ impl CursorAdapter {
             }
             "beforeSubmitPrompt" => {
                 if let Some(prompt_text) = payload.prompt.as_deref() {
-                    let signals = classify_prompt_transient(prompt_text, salt);
-                    event_meta.insert(
-                        "task_category".to_string(),
-                        Value::String(signals.task_category.to_string()),
-                    );
-                    event_meta.insert(
-                        "correction_signal".to_string(),
-                        Value::String(signals.correction_signal.to_string()),
-                    );
-                    event_meta.insert(
-                        "intent_fingerprint".to_string(),
-                        Value::String(signals.intent_fingerprint.clone()),
-                    );
-                    event_meta.insert(
-                        "length_bucket".to_string(),
-                        Value::String(signals.length_bucket.to_string()),
-                    );
-                    discriminator.push(':');
-                    discriminator.push_str(&signals.intent_fingerprint);
+                    attach_prompt_signals(prompt_text, salt, &mut event_meta, &mut discriminator);
                 }
                 outcome = EventOutcome::Success;
                 NormalizedEventType::PromptSubmitted

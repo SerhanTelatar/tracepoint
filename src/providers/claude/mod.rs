@@ -22,15 +22,16 @@ use crate::database::models::{CanonicalToolCategory, EventOutcome, NormalizedEve
 use crate::ingestion::deduplication::compute_exact_dedup_key;
 use crate::ingestion::envelope::{EventEnvelope, CANONICAL_ENVELOPE_VERSION};
 use crate::privacy::{
-    classify_error_transient, classify_prompt_transient, hash_project_id, hash_session_id,
-    sanitize_closed_token, sanitize_metadata_map,
+    classify_error_transient, hash_project_id, hash_session_id, sanitize_closed_token,
+    sanitize_metadata_map,
 };
 use crate::providers::capabilities::{
     EventSupport, ProviderCapabilities, StdoutContract, SupportStatus,
 };
 use crate::providers::common::{
-    binary_in_path, extract_canonical_tool_signals, extract_transient_error_text,
-    inspect_matcher_hooks_json, install_matcher_hooks_json, uninstall_matcher_hooks_json,
+    attach_prompt_signals, binary_in_path, extract_canonical_tool_signals,
+    extract_transient_error_text, inspect_matcher_hooks_json, install_matcher_hooks_json,
+    uninstall_matcher_hooks_json,
 };
 use crate::providers::traits::{
     DetectionResult, InstallPlan, ProviderAdapter, ProviderInstallStatus, SetupReport,
@@ -177,25 +178,7 @@ pub fn parse_hook_payload(
         }
         "UserPromptSubmit" => {
             if let Some(prompt_text) = payload.prompt.as_deref() {
-                let signals = classify_prompt_transient(prompt_text, salt);
-                event_meta.insert(
-                    "task_category".to_string(),
-                    Value::String(signals.task_category.to_string()),
-                );
-                event_meta.insert(
-                    "correction_signal".to_string(),
-                    Value::String(signals.correction_signal.to_string()),
-                );
-                event_meta.insert(
-                    "intent_fingerprint".to_string(),
-                    Value::String(signals.intent_fingerprint.clone()),
-                );
-                event_meta.insert(
-                    "length_bucket".to_string(),
-                    Value::String(signals.length_bucket.to_string()),
-                );
-                discriminator.push(':');
-                discriminator.push_str(&signals.intent_fingerprint);
+                attach_prompt_signals(prompt_text, salt, &mut event_meta, &mut discriminator);
             }
             outcome = EventOutcome::Success;
             NormalizedEventType::PromptSubmitted
@@ -325,7 +308,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             group: "A",
             surfaces: &["cli", "subagents"],
             integration_method: "Native hooks (~/.claude/settings.json)",
-            status: SupportStatus::NativeStable,
+            status: SupportStatus::NativePreview,
             stdout_contract: StdoutContract::Empty,
             session_events: EventSupport::DirectlyObserved,
             prompt_events: EventSupport::DirectlyObserved,

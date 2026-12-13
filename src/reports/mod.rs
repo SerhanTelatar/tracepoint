@@ -80,6 +80,7 @@ pub fn generate_weekly_report(
                         | "repeated_correction"
                         | "possible_workaround"
                         | "api_turn_failure"
+                        | "edit_thrash_loop"
                 )
         })
         .collect();
@@ -87,7 +88,16 @@ pub fn generate_weekly_report(
     let workflow_patterns: Vec<&PatternRecord> = window_patterns
         .iter()
         .copied()
-        .filter(|p| !p.is_noise && p.observation_type == "recurring_workflow")
+        .filter(|p| {
+            !p.is_noise
+                && matches!(
+                    p.observation_type.as_str(),
+                    "recurring_workflow"
+                        | "recurring_task_intent"
+                        | "workflow_sequence"
+                        | "repeated_style_instruction"
+                )
+        })
         .collect();
 
     let cross_provider_patterns: Vec<&PatternRecord> = window_patterns
@@ -249,12 +259,12 @@ pub fn generate_weekly_report(
         let _ = writeln!(md);
     }
 
-    // 4. Potential Opportunities (at most 3)
-    let _ = writeln!(md, "## 4. Potential Opportunities\n");
+    // 4. Recommended Tools & Potential Opportunities (at most 3)
+    let _ = writeln!(md, "## 4. Potential Opportunities & Recommended Tools\n");
     if active_opportunities.is_empty() {
         let _ = writeln!(
             md,
-            "No patterns currently meet the evidence thresholds for an opportunity hypothesis. Continue collecting workflow observations before drawing conclusions.\n"
+            "No patterns currently meet the evidence thresholds for a tool or opportunity recommendation. Continue collecting workflow observations before drawing conclusions.\n"
         );
     } else {
         for (idx, opp) in active_opportunities.iter().enumerate() {
@@ -268,6 +278,25 @@ pub fn generate_weekly_report(
                 opp.status
             );
             let _ = writeln!(md, "- **Problem:** {}", ev.recurring_problem);
+            if !ev.recommended_tool_proposal.is_empty() {
+                let kind = if ev.recommended_tool_kind.is_empty() {
+                    "tool"
+                } else {
+                    ev.recommended_tool_kind.as_str()
+                };
+                let _ = writeln!(
+                    md,
+                    "- **Recommended tool (`{}`):** {}",
+                    kind, ev.recommended_tool_proposal
+                );
+            }
+            if !ev.personal_workflow_benefit.is_empty() {
+                let _ = writeln!(
+                    md,
+                    "- **Workflow speedup:** {}",
+                    ev.personal_workflow_benefit
+                );
+            }
             let _ = writeln!(md, "- **Supporting evidence:** {}", ev.supporting_evidence);
             let _ = writeln!(
                 md,
@@ -284,8 +313,13 @@ pub fn generate_weekly_report(
             );
             let _ = writeln!(
                 md,
-                "- **External market demand:** unvalidated — *{}*\n",
+                "- **External market demand:** unvalidated — *{}*",
                 MARKET_DEMAND_NOTICE
+            );
+            let _ = writeln!(
+                md,
+                "- **Next step to build with your agent:** `tracepoint blueprint {}`\n",
+                opp.id
             );
         }
     }
@@ -349,6 +383,10 @@ fn humanize_pattern_title(pat: &PatternRecord) -> String {
         "repeated_correction" => "Repeated correction cycle",
         "possible_workaround" => "Possible fallback workaround",
         "api_turn_failure" => "API / turn failure",
+        "edit_thrash_loop" => "Edit-thrash / regression loop",
+        "repeated_style_instruction" => "Repeated agent instruction",
+        "recurring_task_intent" => "Recurring task intent",
+        "workflow_sequence" => "Recurring workflow loop",
         "recurring_workflow" => "Recurring workflow",
         _ => "Recurring pattern",
     };
@@ -388,6 +426,10 @@ fn derive_evidence_priorities(
             ),
             "possible_workaround" => format!(
                 "Inspect the `{}` fallback sequence ({} sessions{}) to confirm whether primary tool configuration or permissions cause avoidable failures.",
+                pat.category, pat.distinct_sessions, provider_note
+            ),
+            "edit_thrash_loop" => format!(
+                "Break the recurring `{}` edit-and-regression loop ({} sessions{}) by adding a verification plugin/MCP or incremental checkpoint `SKILL.md`.",
                 pat.category, pat.distinct_sessions, provider_note
             ),
             _ => continue,

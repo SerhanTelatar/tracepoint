@@ -668,6 +668,10 @@ fn map_opportunity_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OpportunityR
             what_remains_uncertain: String::new(),
             why_not_worth_building: String::new(),
             market_demand_notice: "External market demand has not been validated.".to_string(),
+            recommended_tool_kind: String::new(),
+            recommended_tool_proposal: String::new(),
+            personal_workflow_benefit: String::new(),
+            product_potential: String::new(),
         });
     Ok(OpportunityRecord {
         id: row.get(0)?,

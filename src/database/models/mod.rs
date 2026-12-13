@@ -422,6 +422,14 @@ pub struct OpportunityEvidence {
     pub what_remains_uncertain: String,
     pub why_not_worth_building: String,
     pub market_demand_notice: String,
+    #[serde(default)]
+    pub recommended_tool_kind: String,
+    #[serde(default)]
+    pub recommended_tool_proposal: String,
+    #[serde(default)]
+    pub personal_workflow_benefit: String,
+    #[serde(default)]
+    pub product_potential: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

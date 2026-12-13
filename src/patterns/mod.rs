@@ -222,9 +222,16 @@ fn classify_scope(
     provider_count: usize,
     thresholds: &OpportunityThresholdConfig,
 ) -> &'static str {
-    let is_friction = matches!(
+    let is_actionable = matches!(
         obs_type,
-        "repeated_failure" | "retry_loop" | "repeated_correction" | "possible_workaround"
+        "repeated_failure"
+            | "retry_loop"
+            | "repeated_correction"
+            | "possible_workaround"
+            | "recurring_task_intent"
+            | "workflow_sequence"
+            | "repeated_style_instruction"
+            | "edit_thrash_loop"
     );
     let meets_thresholds = obs_count >= thresholds.min_observations
         && distinct_sessions >= thresholds.min_sessions
@@ -233,12 +240,17 @@ fn classify_scope(
     if obs_type == "api_turn_failure" {
         return "project_specific_issue";
     }
+    if obs_type == "repeated_style_instruction" {
+        return "personal_workflow";
+    }
 
-    if is_friction {
+    if is_actionable {
         if meets_thresholds && project_count >= 2 {
             "market_opportunity_hypothesis"
         } else if (project_count >= 2 || provider_count >= 2) && distinct_sessions >= 2 {
             "reusable_tool_candidate"
+        } else if matches!(obs_type, "recurring_task_intent" | "workflow_sequence") {
+            "personal_workflow"
         } else {
             "project_specific_issue"
         }

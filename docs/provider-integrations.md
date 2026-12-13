@@ -1,76 +1,20 @@
-# Provider Integrations
+# Provider Integrations Overview
 
-Tracepoint uses independent adapters for **Claude Code** and **Gemini CLI** verified against their official hook specifications. Tracepoint never assumes both tools share identical schemas, lifecycle hooks, or stdout contracts.
+Tracepoint uses a **provider-agnostic adapter architecture** (`ProviderAdapter` trait + `ProviderRegistry`) supporting 12 local AI coding agents across native hooks, executable hook scripts, and JS/TS plugin APIs—while transparently labeling researched, fallback, and unsupported cloud tools.
 
-## Verification Status
+For complete details, see:
 
-| Provider | Official Specification Verified | Synthetic Fixture Tests | Live Installed Provider Binary Test |
-|---|---|---|---|
-| Claude Code | Verified against `https://code.claude.com/docs/en/hooks` | Covered by `tests/provider_integration_tests.rs`, `tests/privacy_tests.rs`, `tests/setup_safety_tests.rs` | **Not yet manually verified** in this automated build environment; validate with `tracepoint doctor` after installing locally |
-| Gemini CLI | Verified against `https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/reference.md` | Covered by `tests/provider_integration_tests.rs`, `tests/privacy_tests.rs`, `tests/setup_safety_tests.rs` | **Not yet manually verified** in this automated build environment; validate with `tracepoint doctor` after installing locally |
+- **[Provider Support Matrix](provider-support-matrix.md)** — Verified event coverage, config locations, stdout contracts, limitations, and separate synthetic vs. live-binary verification status for all Group A, Group B, Group C, and Cloud surfaces.
+- **[Provider-Agnostic Architecture](provider-architecture.md)** — `ProviderAdapter` v2 trait, canonical `EventEnvelope`, 12 canonical tool categories, host/runtime separation (`runtime_provider` vs `host_application`), and cross-surface deduplication.
+- **[Integration Discovery & Safe Installation](integration-installation.md)** — `tracepoint providers list|detect|status`, preview-and-approval batch setup, timestamped backups, malformed-file safety, and provider-specific trust caveats (such as Codex `trusted_hash`).
+- **[Cross-Provider Analysis](cross-provider-analysis.md)** — How equivalent events across different agents normalize into shared fingerprints with preserved per-provider attribution.
+- **[Cloud Agent Limitations & Fallbacks](cloud-agent-limitations.md)** — Why remote cloud agents (Codex Cloud, Devin Cloud, Copilot Cloud, Cursor Cloud) are `unsupported` locally and why transcript scraping is prohibited.
+- **[Provider Testing & Verification](provider-testing.md)** — Automated test suites, `tracepoint test <provider>`, and per-adapter release latency benchmarks.
 
----
+## Summary of Implemented Local Adapters
 
-## 1. Claude Code Integration
-
-- **Default config location:** `~/.claude/settings.json`
-- **Stdout contract:** **Empty stdout (0 bytes)** with exit code `0`. Claude Code injects stdout text from `SessionStart` and `UserPromptSubmit` into conversation context, so Tracepoint never writes to stdout for Claude Code hooks.
-- **Stderr contract:** Structured diagnostics only when `--verbose` or `TRACEPOINT_LOG` is set.
-- **Exit code:** Always `0` (fail-open; never emits exit code `2` which would block tool execution or stop hooks).
-
-### Supported Events
-
-| Claude Event | Normalized Event | Extracted Signals (Closed Vocabulary Only) |
+| Group | Provider IDs | Integration Mechanisms |
 |---|---|---|
-| `SessionStart` | `session_start` | `source` (`startup`, `resume`, `clear`, `compact`, `other`), `permission_mode` |
-| `SessionEnd` | `session_end` | `reason` (`clear`, `logout`, `prompt_input_exit`, `exit`, `other`), `ended_at` |
-| `UserPromptSubmit` | `prompt_submitted` | Transient `task_category`, `correction_signal`, `intent_fingerprint`, `length_bucket` |
-| `PreToolUse` | `tool_started` | `tool_category`, hashed `tool_use_id`, transient `command_family` or `file_group` |
-| `PostToolUse` | `tool_succeeded` | `tool_category`, hashed `tool_use_id`, transient `command_family` or `file_group` |
-| `PostToolUseFailure` | `tool_failed` | `tool_category`, hashed `tool_use_id`, transient `error_class`, `is_interrupt` |
-| `Stop` | `turn_completed` | `stop_hook_active` |
-| `StopFailure` | `turn_failed` | Transient API `error_class` (`rate_limit_or_api_error`, etc.) |
-
-### Directly Observable vs. Unavailable (Claude Code)
-
-- **Directly observable:** Session start/end (on normal exits), prompt submission cadence, pre/post tool invocations with `tool_use_id`, tool failures vs. user interrupts (`is_interrupt`), and API turn failures (`StopFailure`).
-- **Inferred:** Post-failure retry loops, correction cycles, and fallback tool workarounds.
-- **Unavailable / Unknown:** Internal reasoning, token usage, manual edits outside Claude Code, and exact task duration.
-
----
-
-## 2. Gemini CLI Integration
-
-- **Default config location:** `~/.gemini/settings.json`
-- **Stdout contract:** **Valid JSON object (`{}\n`)** with exit code `0`. Gemini CLI strictly parses hook stdout as JSON; printing plain text or diagnostics to stdout causes parse errors.
-- **Stderr contract:** Diagnostics only when verbose logging is enabled.
-- **Exit code:** Always `0` (fail-open; never returns `decision: "deny"` or exit code `2`).
-- **Config note:** Tracepoint preserves `hooksConfig` verbatim. If `hooksConfig.enabled` is explicitly `false`, `tracepoint setup gemini` and `tracepoint doctor` warn you rather than silently overriding your setting.
-
-### Supported Events
-
-| Gemini Event | Normalized Event | Extracted Signals (Closed Vocabulary Only) |
-|---|---|---|
-| `SessionStart` | `session_start` | ISO 8601 `timestamp`, `source` (`startup`, `resume`, `clear`, `other`) |
-| `SessionEnd` | `session_end` | ISO 8601 `timestamp`, `reason` (`exit`, `clear`, `logout`, `prompt_input_exit`, `other`) |
-| `BeforeAgent` | `prompt_submitted` | Transient `task_category`, `correction_signal`, `intent_fingerprint`, `length_bucket` |
-| `AfterAgent` | `turn_completed` | `stop_hook_active` (`prompt_response` is never deserialized or stored) |
-| `BeforeTool` | `tool_started` | `tool_category`, `is_mcp_tool`, transient `command_family` or `file_group` |
-| `AfterTool` | `tool_succeeded` or `tool_failed` | Failure inferred directly from `tool_response.error`; `llmContent` and `returnDisplay` are never deserialized |
-
-### Directly Observable vs. Unavailable (Gemini CLI)
-
-- **Directly observable:** Session start/end with provider-supplied ISO 8601 timestamps, `BeforeAgent`/`AfterAgent` turn boundaries, tool category and MCP tool usage, and `AfterTool` errors when `tool_response.error` is populated.
-- **Inferred:** Tool failure status (derived from `tool_response.error` rather than a dedicated failure event), retry loops, correction cycles, and fallback tool workarounds.
-- **Unavailable / Unknown:** Dedicated per-call `tool_use_id` join keys, dedicated API turn-failure hook events (no `StopFailure` equivalent), manual edits outside Gemini CLI, and exact task duration.
-
----
-
-## Managed Hook Identification & Safe Setup
-
-Tracepoint marks every installed hook command with `--managed-by tracepoint` (and names Gemini hooks `tracepoint-<event>`). During `setup` and `uninstall`:
-
-1. Existing configuration files are validated as JSON objects first; malformed files are **never** overwritten.
-2. Timestamped backups are created in `~/.tracepoint/backups/` before any edit.
-3. All unrelated settings and user-authored hooks remain untouched.
-4. Both `setup` and `uninstall` are idempotent and support `--dry-run`.
+| **Group A (Primary)** | `claude-code`, `codex`, `antigravity`, `gemini-cli`, `cursor`, `windsurf` (Cascade + Devin Local) | Provider-specific JSON hooks (`settings.json`, `hooks.json`, `config.json`) with exact per-provider stdout contracts |
+| **Group B (Native & Plugin)** | `copilot` (CLI), `kiro` (V3), `opencode` (JS plugin), `cline` (POSIX hook scripts), `continue` (CLI), `pi` (TS extension) | Standalone JSON manifests, executable POSIX scripts, and zero-dependency async JS/TS plugins |
+| **Group C & Cloud** | `aider`, `jetbrains-junie`, `zed-acp`, `amazon-q`, `sourcegraph-amp`, `openhands`, `goose`, `qwen-code`, `codex-cloud`, `devin-cloud`, `copilot-cloud`, `cursor-cloud` | Inventoried transparently as `git-fallback`, `research`, or `unsupported` (never misrepresented as integrated) |
