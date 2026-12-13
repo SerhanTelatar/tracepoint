@@ -147,12 +147,22 @@ pub fn normalize_rfc3339_or_now(raw: Option<&str>) -> String {
 }
 
 /// Checks if an executable binary exists on `$PATH`.
+/// On Windows, also checks standard executable extensions (`.exe`, `.cmd`, `.bat`).
 pub fn binary_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);
         if candidate.is_file() && is_executable_file(&candidate) {
             return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{}.{}", name, ext));
+                if with_ext.is_file() && is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
         }
     }
     None

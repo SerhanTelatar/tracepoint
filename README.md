@@ -54,16 +54,66 @@ Tracepoint strictly separates **schema/synthetic verification** from **live bina
 - **Never persisted:** Full user prompts, assistant responses, source code, tool arguments/outputs, raw error stack traces, environment variables, API keys/tokens/credentials, provider transcripts (`transcript_path` is never read), or full local filesystem paths.
 - **Zero network / zero LLM calls:** Runs 100% offline with zero telemetry and no background daemon.
 
-## Installation
+## Supported Platforms & Installation
 
-Requires Rust (Edition 2021):
+Tracepoint is a **desktop/workstation CLI** built in Rust (with bundled SQLite, so no external `sqlite3` library is required).
 
-```bash
-git clone https://github.com/SerhanTelatar/tracepoint.git
-cd tracepoint
-cargo build --release
-cargo install --path .
-```
+| Platform | Status | Local Data Directory | Notes |
+|---|---|---|---|
+| **macOS** (Apple Silicon & Intel) | Supported (live verified) | `~/.tracepoint/` | Full support across all 12 adapters |
+| **Linux** (x86_64 & ARM64) | Supported | `~/.tracepoint/` | Requires a C toolchain (`gcc`/`cc`) to build bundled SQLite |
+| **Windows** (10/11, PowerShell) | Supported | `%USERPROFILE%\.tracepoint\` | Requires Rust + Visual Studio C++ Build Tools; Cline POSIX shell hooks are macOS/Linux only |
+| **iOS / Android (Mobile)** | Not supported | N/A | Local CLI/IDE shell hooks require a desktop OS |
+
+### macOS
+
+1. Install Rust (if not already installed):
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   source "$HOME/.cargo/env"
+   ```
+   *(Xcode Command Line Tools are required if not installed: `xcode-select --install`)*
+2. Clone and install Tracepoint onto your `PATH` (`~/.cargo/bin/tracepoint`):
+   ```bash
+   git clone https://github.com/SerhanTelatar/tracepoint.git
+   cd tracepoint
+   cargo install --path .
+   tracepoint --version
+   ```
+
+### Linux (Ubuntu / Debian / Fedora / Arch)
+
+1. Install a C compiler and Rust:
+   ```bash
+   # Debian / Ubuntu:
+   sudo apt update && sudo apt install -y build-essential git curl
+
+   # Install Rust via rustup:
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   source "$HOME/.cargo/env"
+   ```
+2. Clone and install Tracepoint:
+   ```bash
+   git clone https://github.com/SerhanTelatar/tracepoint.git
+   cd tracepoint
+   cargo install --path .
+   tracepoint --version
+   ```
+   *(Ensure `~/.cargo/bin` is on your `PATH` in `~/.bashrc` or `~/.zshrc`.)*
+
+### Windows (PowerShell)
+
+1. Install prerequisites:
+   - [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload (needed to compile bundled SQLite).
+   - [Rust via rustup-init.exe](https://rustup.rs/) (or `winget install Rustlang.Rustup`).
+2. Reopen PowerShell, clone, and install Tracepoint (`%USERPROFILE%\.cargo\bin\tracepoint.exe`):
+   ```powershell
+   git clone https://github.com/SerhanTelatar/tracepoint.git
+   cd tracepoint
+   cargo install --path .
+   tracepoint --version
+   ```
+   *(If `tracepoint` is not recognized, ensure `%USERPROFILE%\.cargo\bin` is in your User `PATH` and restart your terminal.)*
 
 ## Quick Start
 

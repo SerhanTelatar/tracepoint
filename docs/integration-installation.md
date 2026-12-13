@@ -2,6 +2,18 @@
 
 Tracepoint treats every coding agent's configuration file as user-owned data.
 
+## 0. Platform Requirements & Paths
+
+Tracepoint runs on **macOS, Linux, and Windows** (desktop/workstation environments only; mobile platforms such as iOS and Android are not supported because coding-agent shell hooks require a local desktop OS).
+
+| OS | Tracepoint Home | Default Binary Location | Platform Notes |
+|---|---|---|---|
+| **macOS** | `~/.tracepoint/` (`0700`) | `~/.cargo/bin/tracepoint` | Requires Xcode CLI tools (`xcode-select --install`) + Rust |
+| **Linux** | `~/.tracepoint/` (`0700`) | `~/.cargo/bin/tracepoint` | Requires `build-essential` / `gcc` + Rust |
+| **Windows** | `%USERPROFILE%\.tracepoint\` | `%USERPROFILE%\.cargo\bin\tracepoint.exe` | Requires Visual Studio C++ Build Tools + Rust; Devin Local uses `%APPDATA%\devin\config.json`; Cline POSIX shell hooks (`sh`) apply to macOS/Linux only |
+
+You can override the local data directory on any OS with the `TRACEPOINT_HOME` environment variable.
+
 ## 1. Discovering Installed Providers
 
 ```bash

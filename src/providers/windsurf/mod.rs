@@ -99,6 +99,16 @@ fn is_devin_config_path(path: &Path) -> bool {
     s.contains("devin")
 }
 
+fn devin_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(cfg) = dirs::config_dir() {
+            return Some(cfg.join("devin"));
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".config").join("devin"))
+}
+
 impl WindsurfDevinAdapter {
     pub fn parse_hook_payload(
         raw_json: &str,
@@ -383,7 +393,7 @@ impl ProviderAdapter for WindsurfDevinAdapter {
 
     fn detect(&self) -> DetectionResult {
         let home = dirs::home_dir();
-        let devin_dir = home.as_ref().map(|h| h.join(".config").join("devin"));
+        let devin_dir = devin_config_dir();
         let ws_dir = home.as_ref().map(|h| h.join(".codeium").join("windsurf"));
         let devin_bin = binary_in_path("devin");
         let ws_bin = binary_in_path("windsurf");
@@ -421,11 +431,12 @@ impl ProviderAdapter for WindsurfDevinAdapter {
     }
 
     fn default_config_path(&self) -> Result<PathBuf> {
-        let home = dirs::home_dir().context("Unable to determine home directory")?;
-        let devin_dir = home.join(".config").join("devin");
-        if devin_dir.exists() {
-            return Ok(devin_dir.join("config.json"));
+        if let Some(devin_dir) = devin_config_dir() {
+            if devin_dir.exists() {
+                return Ok(devin_dir.join("config.json"));
+            }
         }
+        let home = dirs::home_dir().context("Unable to determine home directory")?;
         Ok(home.join(".codeium").join("windsurf").join("hooks.json"))
     }
 
