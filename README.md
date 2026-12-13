@@ -30,7 +30,7 @@ Tracepoint strictly separates **schema/synthetic verification** from **live bina
 ### Group A — Primary Local Hook Integrations
 - **Claude Code** (`claude-code`, alias `claude`) — `native-preview` (synthetic passed; live test pending) — `~/.claude/settings.json`
 - **OpenAI Codex CLI** (`codex`, local CLI only) — `native-preview` (synthetic passed; live test pending) — `$CODEX_HOME/hooks.json` / `~/.codex/hooks.json`
-- **Google Antigravity** (`antigravity`, IDE/CLI) — `native-preview` (synthetic passed; live test pending) — `~/.gemini/config/hooks.json`
+- **Google Antigravity** (`antigravity`, IDE/CLI) — `native-stable` (synthetic + live macOS verified) — `~/.gemini/config/hooks.json`
 - **Gemini CLI** (`gemini-cli`, alias `gemini`) — `native-preview` (synthetic passed; live test pending) — `~/.gemini/settings.json`
 - **Cursor** (`cursor`, local Agent/CLI) — `native-preview` (synthetic passed; live test pending) — `~/.cursor/hooks.json`
 - **Windsurf / Devin Local** (`windsurf`, alias `devin-local`) — `native-preview` (synthetic passed; live test pending) — `~/.config/devin/config.json` or `~/.codeium/windsurf/hooks.json`

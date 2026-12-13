@@ -1,14 +1,15 @@
 //! Google Antigravity native hook adapter.
 //!
-//! Verified against https://antigravity.google/docs/hooks/
-//! Strictly separate from Gemini CLI (`gemini-cli`) even though both store
-//! user configuration under `~/.gemini/`:
-//! - Antigravity uses `~/.gemini/config/hooks.json` with named hook groups
-//!   (`"tracepoint": { "enabled": true, "PreToolUse": [...], ... }`).
-//! - Gemini CLI uses `~/.gemini/settings.json` (`hooks.<Event>`).
-//! - Antigravity payloads use `conversationId`, `workspacePaths`, `tool_call`/`toolCall`.
-//! - Antigravity stdout MUST be valid JSON (`{"decision":"allow"}\n`); plain text
-//!   on stdout is surfaced to the user as an interactive system message!
+//! Verified against live Antigravity Hooks Guide (`hooks.json`, camelCase protojson):
+//! - Supported lifecycle events installed:
+//!   `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`
+//! - `PreInvocation` receives `lastUserInput` and `invocationNum`; Tracepoint
+//!   extracts transient prompt signals ONLY when `invocationNum == 0` (start of
+//!   each user turn) so multi-tool turns never duplicate the same prompt.
+//! - Strict protojson stdout contract:
+//!   - `PreToolUse`: `{"decision":"allow"}\n`
+//!   - `SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`: `{}\n`
+//! - Strictly separate from Gemini CLI (`~/.gemini/settings.json`).
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -20,7 +21,7 @@ use crate::database::models::{CanonicalToolCategory, EventOutcome, NormalizedEve
 use crate::ingestion::deduplication::compute_exact_dedup_key;
 use crate::ingestion::envelope::{EventEnvelope, CANONICAL_ENVELOPE_VERSION};
 use crate::privacy::{
-    classify_error_transient, hash_project_id, hash_session_id, sanitize_metadata_map,
+    classify_error_transient, hash_project_id, hash_session_id, hash_turn_id, sanitize_metadata_map,
 };
 use crate::providers::capabilities::{
     EventSupport, ProviderCapabilities, StdoutContract, SupportStatus,
@@ -38,10 +39,10 @@ pub const PROVIDER_ID: &str = "antigravity";
 const GROUP_KEY: &str = "tracepoint";
 
 pub const SUPPORTED_EVENTS: &[&str] = &[
-    "UserPromptSubmit",
+    "SessionStart",
+    "PreInvocation",
     "PreToolUse",
     "PostToolUse",
-    "AgentResponse",
     "Stop",
 ];
 
@@ -49,8 +50,9 @@ const MATCHER_EVENTS: &[&str] = &["PreToolUse", "PostToolUse"];
 
 pub struct AntigravityAdapter;
 
-/// Tolerant Antigravity hook payload parser.
-/// `transcriptPath` and raw response text are intentionally ignored.
+/// Tolerant Antigravity camelCase protojson payload parser.
+/// `transcriptPath` and `artifactDirectoryPath` are intentionally omitted so
+/// transcripts are never deserialized or read.
 #[derive(Debug, Deserialize)]
 struct AntigravityPayload {
     #[serde(default, alias = "conversation_id", alias = "session_id")]
@@ -65,8 +67,16 @@ struct AntigravityPayload {
     hook_event_name: Option<String>,
     #[serde(default)]
     timestamp: Option<String>,
+    #[serde(default, alias = "lastUserInput")]
+    last_user_input: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
+    #[serde(default, alias = "invocationNum")]
+    invocation_num: Option<u64>,
+    #[serde(default, alias = "initialNumSteps")]
+    initial_num_steps: Option<u64>,
+    #[serde(default, alias = "stepIdx")]
+    step_idx: Option<u64>,
     #[serde(default, alias = "toolCall")]
     tool_call: Option<AntigravityToolCall>,
     #[serde(default)]
@@ -77,6 +87,10 @@ struct AntigravityPayload {
     error: Option<Value>,
     #[serde(default, alias = "toolResult")]
     tool_result: Option<Value>,
+    #[serde(default, alias = "terminationReason")]
+    termination_reason: Option<String>,
+    #[serde(default, alias = "continuationActive")]
+    continuation_active: Option<bool>,
     #[serde(default)]
     duration_ms: Option<u64>,
 }
@@ -89,6 +103,14 @@ struct AntigravityToolCall {
     args: Option<Value>,
     #[serde(default, alias = "callId")]
     id: Option<String>,
+}
+
+/// Returns the exact strict-protojson stdout bytes for a given Antigravity event.
+pub fn stdout_bytes_for_event(event_hint: Option<&str>) -> &'static [u8] {
+    match event_hint {
+        Some("PreToolUse") => b"{\"decision\":\"allow\"}\n",
+        _ => b"{}\n",
+    }
 }
 
 impl AntigravityAdapter {
@@ -113,7 +135,13 @@ impl AntigravityAdapter {
         let raw_cwd = payload
             .cwd
             .as_deref()
-            .or_else(|| payload.workspace_paths.as_ref().and_then(|v| v.first()).map(String::as_str));
+            .or_else(|| {
+                payload
+                    .workspace_paths
+                    .as_ref()
+                    .and_then(|v| v.first())
+                    .map(String::as_str)
+            });
 
         let timestamp = normalize_rfc3339_or_now(payload.timestamp.as_deref());
         let session_id = hash_session_id(PROVIDER_ID, raw_conv, salt);
@@ -146,6 +174,7 @@ impl AntigravityAdapter {
 
         let mut tool_category: Option<CanonicalToolCategory> = None;
         let mut provider_event_id: Option<String> = None;
+        let mut provider_turn_id: Option<String> = None;
         let outcome: EventOutcome;
         let mut discriminator = hook_event_name.to_string();
 
@@ -154,8 +183,37 @@ impl AntigravityAdapter {
                 outcome = EventOutcome::Success;
                 NormalizedEventType::SessionStart
             }
+            "PreInvocation" => {
+                // Antigravity fires PreInvocation before EVERY model call in a turn
+                // (invocationNum = 0 at user message start, 1..N after tool calls).
+                // Record user prompt signals ONLY on invocationNum == 0 to avoid duplicates.
+                let inv_num = payload.invocation_num.unwrap_or(0);
+                if inv_num > 0 {
+                    bail!("skip_subsequent_pre_invocation: invocationNum={}", inv_num);
+                }
+                if let Some(steps) = payload.initial_num_steps {
+                    let turn_raw = format!("{}:turn:{}", raw_conv.unwrap_or("agy"), steps);
+                    provider_turn_id = Some(hash_turn_id(&turn_raw, salt));
+                    provider_event_id = Some(crate::privacy::hash_provider_event_id(&turn_raw, salt));
+                }
+                let prompt_opt = payload
+                    .last_user_input
+                    .as_deref()
+                    .or(payload.prompt.as_deref())
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(prompt_text) = prompt_opt {
+                    attach_prompt_signals(prompt_text, salt, &mut event_meta, &mut discriminator);
+                }
+                outcome = EventOutcome::Success;
+                NormalizedEventType::PromptSubmitted
+            }
             "UserPromptSubmit" => {
-                if let Some(prompt_text) = payload.prompt.as_deref() {
+                let prompt_opt = payload
+                    .prompt
+                    .as_deref()
+                    .or(payload.last_user_input.as_deref())
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(prompt_text) = prompt_opt {
                     attach_prompt_signals(prompt_text, salt, &mut event_meta, &mut discriminator);
                 }
                 outcome = EventOutcome::Success;
@@ -172,7 +230,14 @@ impl AntigravityAdapter {
                     &mut discriminator,
                 );
                 tool_category = Some(cat);
-                provider_event_id = pevt;
+                provider_event_id = pevt.or_else(|| {
+                    payload.step_idx.map(|idx| {
+                        crate::privacy::hash_provider_event_id(
+                            &format!("{}:pre:{}", raw_conv.unwrap_or("agy"), idx),
+                            salt,
+                        )
+                    })
+                });
                 outcome = EventOutcome::Unknown;
                 NormalizedEventType::ToolStarted
             }
@@ -187,7 +252,14 @@ impl AntigravityAdapter {
                     &mut discriminator,
                 );
                 tool_category = Some(cat);
-                provider_event_id = pevt;
+                provider_event_id = pevt.or_else(|| {
+                    payload.step_idx.map(|idx| {
+                        crate::privacy::hash_provider_event_id(
+                            &format!("{}:post:{}", raw_conv.unwrap_or("agy"), idx),
+                            salt,
+                        )
+                    })
+                });
                 let res_err = payload
                     .tool_result
                     .as_ref()
@@ -206,7 +278,29 @@ impl AntigravityAdapter {
                     NormalizedEventType::ToolSucceeded
                 }
             }
-            "AgentResponse" | "Stop" => {
+            "Stop" => {
+                if let Some(active) = payload.continuation_active {
+                    event_meta.insert("stop_hook_active".to_string(), Value::Bool(active));
+                }
+                let reason = payload.termination_reason.as_deref().unwrap_or("");
+                let err_str = extract_transient_error_text(payload.error.as_ref(), None);
+                if reason == "ERROR" || err_str.is_some() {
+                    let err_class = classify_error_transient(err_str.as_deref(), false);
+                    event_meta.insert(
+                        "error_class".to_string(),
+                        Value::String(err_class.to_string()),
+                    );
+                    outcome = EventOutcome::Failure;
+                    NormalizedEventType::TurnFailed
+                } else if reason == "USER_CANCELED" {
+                    outcome = EventOutcome::Interrupted;
+                    NormalizedEventType::TurnCompleted
+                } else {
+                    outcome = EventOutcome::Success;
+                    NormalizedEventType::TurnCompleted
+                }
+            }
+            "AgentResponse" | "PostInvocation" => {
                 outcome = EventOutcome::Success;
                 NormalizedEventType::TurnCompleted
             }
@@ -222,7 +316,7 @@ impl AntigravityAdapter {
             execution_surface: "ide_agent".to_string(),
             provider_version: None,
             provider_session_id: session_id,
-            provider_turn_id: None,
+            provider_turn_id,
             provider_event_id,
             event_type: hook_event_name.to_string(),
             normalized_event_type: event_type,
@@ -259,19 +353,19 @@ impl ProviderAdapter for AntigravityAdapter {
             group: "A",
             surfaces: &["ide", "cli", "acp"],
             integration_method: "Native hooks (~/.gemini/config/hooks.json)",
-            status: SupportStatus::NativePreview,
-            stdout_contract: StdoutContract::AllowJsonObject,
-            session_events: EventSupport::Inferred,
+            status: SupportStatus::NativeStable,
+            stdout_contract: StdoutContract::EmptyJsonObject,
+            session_events: EventSupport::DirectlyObserved,
             prompt_events: EventSupport::DirectlyObserved,
             tool_events: EventSupport::DirectlyObserved,
-            failure_events: EventSupport::Inferred,
+            failure_events: EventSupport::DirectlyObserved,
             supported_events: SUPPORTED_EVENTS,
             official_docs_url: "https://antigravity.google/docs/hooks/",
             last_verified_date: "2026-12-13",
             supported_os: "macOS, Linux, Windows",
             config_description: "~/.gemini/config/hooks.json (named hook group `tracepoint`)",
-            manual_test_status: "Synthetic verified; live Antigravity runtime not manually verified in CI",
-            limitations: "Separate from Gemini CLI (~/.gemini/settings.json). Cross-surface deduplication guards against double-counting if both run simultaneously.",
+            manual_test_status: "Live verified on macOS Antigravity 2.0 (SessionStart, PreInvocation, PreToolUse, PostToolUse, Stop)",
+            limitations: "Separate from Gemini CLI (~/.gemini/settings.json). PreInvocation gated to invocationNum==0 to avoid duplicate prompt counts on multi-tool turns.",
         }
     }
 
@@ -543,9 +637,9 @@ impl ProviderAdapter for AntigravityAdapter {
         let mut removed = Vec::new();
 
         if let Some(group_val) = root.get(GROUP_KEY).and_then(Value::as_object) {
-            for &ev in SUPPORTED_EVENTS {
-                if group_val.contains_key(ev) {
-                    removed.push(ev.to_string());
+            for k in group_val.keys() {
+                if k != "enabled" {
+                    removed.push(k.clone());
                 }
             }
         }
@@ -584,7 +678,7 @@ impl ProviderAdapter for AntigravityAdapter {
     fn synthetic_test_fixture(&self) -> (&'static str, &'static str) {
         (
             "PostToolUse",
-            r#"{"conversationId":"agy-conv-1","workspacePaths":["/tmp/tracepoint-test"],"hookEventName":"PostToolUse","toolCall":{"id":"tc-1","name":"run_command","args":{"CommandLine":"cargo test"}},"toolResult":{"error":"test failed: assertion failed"}}"#,
+            r#"{"conversationId":"agy-conv-1","workspacePaths":["/tmp/tracepoint-test"],"hookEventName":"PostToolUse","toolCall":{"id":"tc-1","name":"run_command","args":{"CommandLine":"cargo test"}},"error":"exit status 1: test failed"}"#,
         )
     }
 }

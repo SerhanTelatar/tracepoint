@@ -421,3 +421,66 @@ fn cli_providers_commands_and_provider_self_tests_work() {
     assert!(batch_out.status.success());
     let _ = fs::remove_dir_all(tmp.path());
 }
+
+#[test]
+fn antigravity_pre_invocation_debounces_and_enforces_event_specific_stdout() {
+    let registry = ProviderRegistry::new();
+    let agy = registry.find("antigravity").unwrap();
+
+    // 1. PreInvocation with invocationNum == 0 extracts transient prompt signals from lastUserInput
+    let inv0 = json!({
+        "conversationId": "agy-live-1",
+        "workspacePaths": ["/tmp/proj"],
+        "hookEventName": "PreInvocation",
+        "invocationNum": 0,
+        "initialNumSteps": 4,
+        "lastUserInput": "Kısa cevap ver, API dokümantasyonu üret"
+    })
+    .to_string();
+    let env0 = agy.parse_event(&inv0, Some("PreInvocation"), "salt").unwrap();
+    assert_eq!(env0.normalized_event_type.as_str(), "prompt_submitted");
+    assert_eq!(
+        env0.metadata.get("style_preference").and_then(|v| v.as_str()),
+        Some("prefer_concise_output")
+    );
+    assert_eq!(
+        env0.metadata.get("workflow_signature").and_then(|v| v.as_str()),
+        Some("generate_api_docs")
+    );
+
+    // 2. PreInvocation with invocationNum > 0 is skipped so multi-tool turns don't duplicate prompts
+    let inv1 = json!({
+        "conversationId": "agy-live-1",
+        "workspacePaths": ["/tmp/proj"],
+        "hookEventName": "PreInvocation",
+        "invocationNum": 1,
+        "initialNumSteps": 6,
+        "lastUserInput": "Kısa cevap ver, API dokümantasyonu üret"
+    })
+    .to_string();
+    assert!(agy.parse_event(&inv1, Some("PreInvocation"), "salt").is_err());
+
+    // 3. Event-specific strict protojson stdout via compiled CLI:
+    //    PreToolUse -> {"decision":"allow"}\n, PreInvocation -> {}\n
+    let tmp = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_tracepoint");
+    for (ev_name, expected_stdout) in [
+        ("PreToolUse", b"{\"decision\":\"allow\"}\n".as_slice()),
+        ("PreInvocation", b"{}\n".as_slice()),
+        ("PostToolUse", b"{}\n".as_slice()),
+        ("Stop", b"{}\n".as_slice()),
+    ] {
+        let mut child = Command::new(bin)
+            .args(["ingest", "antigravity", "--event", ev_name])
+            .env("TRACEPOINT_HOME", tmp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"{}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, expected_stdout, "Wrong stdout for Antigravity {}", ev_name);
+    }
+}

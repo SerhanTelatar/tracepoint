@@ -364,12 +364,17 @@ fn cmd_providers(action: ProvidersAction) -> Result<()> {
             );
             for adapter in registry.all() {
                 let cap = adapter.capabilities();
+                let verification = if cap.manual_test_status.starts_with("Live verified") {
+                    "live-verified"
+                } else {
+                    "synthetic-only"
+                };
                 println!(
                     "{:<14} {:<24} {:<15} {:<16} {}",
                     cap.provider_id,
                     cap.display_name,
                     cap.status.as_str(),
-                    "synthetic-only",
+                    verification,
                     cap.integration_method
                 );
             }

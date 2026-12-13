@@ -194,7 +194,14 @@ pub fn run_fail_open_ingest(
         );
     }
 
-    let out_bytes = stdout_contract.response_bytes();
+    let out_bytes: &[u8] = if matches!(
+        provider_name.to_ascii_lowercase().as_str(),
+        "antigravity" | "google-antigravity" | "agy"
+    ) {
+        crate::providers::antigravity::stdout_bytes_for_event(event_hint)
+    } else {
+        stdout_contract.response_bytes()
+    };
     if !out_bytes.is_empty() {
         let mut stdout = io::stdout().lock();
         let _ = stdout.write_all(out_bytes);
