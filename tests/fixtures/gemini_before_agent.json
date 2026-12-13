@@ -1,0 +1,8 @@
+{
+  "session_id": "gemini-sess-001",
+  "transcript_path": "/Users/alice/.gemini/tmp/project/transcript.json",
+  "cwd": "/Users/alice/work/another-private-app",
+  "hook_event_name": "BeforeAgent",
+  "timestamp": "2026-12-10T10:15:00Z",
+  "prompt": "Fix the failing pytest tests for our OAuth client using password=MySecretPass999 and AIzaSyD-1234567890abcdefghijk"
+}

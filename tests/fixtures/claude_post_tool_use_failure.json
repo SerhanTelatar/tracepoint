@@ -1,0 +1,14 @@
+{
+  "session_id": "claude-sess-001",
+  "transcript_path": "/Users/alice/.claude/projects/secret-client/transcript.jsonl",
+  "cwd": "/Users/alice/work/secret-client-repo",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUseFailure",
+  "tool_name": "Bash",
+  "tool_use_id": "toolu_01ABC123XYZ",
+  "tool_input": {
+    "command": "API_KEY=sk-live-secret999999999 cargo test -- --nocapture"
+  },
+  "error": "error[E0308]: mismatched types in /Users/alice/work/secret-client-repo/src/auth.rs; Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc",
+  "is_interrupt": false
+}

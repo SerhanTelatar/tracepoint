@@ -1,0 +1,8 @@
+{
+  "session_id": "claude-sess-001",
+  "transcript_path": "/Users/alice/.claude/projects/secret-client/transcript.jsonl",
+  "cwd": "/Users/alice/work/secret-client-repo",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "The cargo test suite is still failing with a database migration error. Here is my secret token sk-proj-SUPERSECRET1234567890 and postgres://admin:hunter2@db.internal:5432/prod — please fix the error."
+}

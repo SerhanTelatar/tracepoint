@@ -1,0 +1,10 @@
+{
+  "session_id": "gemini-sess-001",
+  "transcript_path": "/Users/alice/.gemini/tmp/project/transcript.json",
+  "cwd": "/Users/alice/work/another-private-app",
+  "hook_event_name": "AfterAgent",
+  "timestamp": "2026-12-10T10:17:00Z",
+  "prompt": "RAW_USER_PROMPT_NEVER_STORE",
+  "prompt_response": "FULL_GEMINI_ASSISTANT_RESPONSE_NEVER_STORE",
+  "stop_hook_active": false
+}

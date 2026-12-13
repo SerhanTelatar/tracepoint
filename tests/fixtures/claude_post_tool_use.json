@@ -1,0 +1,18 @@
+{
+  "session_id": "claude-sess-001",
+  "transcript_path": "/Users/alice/.claude/projects/secret-client/transcript.jsonl",
+  "cwd": "/Users/alice/work/secret-client-repo",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Edit",
+  "tool_use_id": "toolu_01DEF456UVW",
+  "tool_input": {
+    "file_path": "/Users/alice/work/secret-client-repo/src/migrations.rs",
+    "old_string": "let secret = \"TOP_SECRET_CODE\";",
+    "new_string": "let secret = env_var();"
+  },
+  "tool_response": {
+    "success": true,
+    "content": "COMPLETE_SOURCE_CODE_NEVER_PERSIST"
+  }
+}
