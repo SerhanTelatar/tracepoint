@@ -365,7 +365,13 @@ pub fn family_for_action(action: &str) -> &'static str {
         }
         "cmake" | "ninja" | "rustc" | "gcc" | "clang" | "javac" => "build_tool",
         "xcrun" | "xcodegen" | "adb" | "fastlane" | "expo" => "mobile_tooling",
-        "psql" | "sqlite3" | "mysql" | "alembic" | "prisma" | "sqlx" | "diesel" => "db_migrate",
+        "alembic" if matches!(sub, "upgrade" | "downgrade" | "revision") => "db_migrate",
+        "prisma" | "sqlx" if sub == "migrate" => "db_migrate",
+        "diesel" if sub == "migration" => "db_migrate",
+        // A database client may only be reading, so it never counts as a migration.
+        "psql" | "sqlite3" | "mysql" | "redis-cli" | "alembic" | "prisma" | "sqlx" | "diesel" => {
+            "db_ops"
+        }
         "curl" | "wget" => "http_client",
         "ps" | "pgrep" | "lsof" | "kill" => "process_inspect",
         LOCAL_SCRIPT => LOCAL_SCRIPT,
@@ -676,6 +682,31 @@ mod tests {
         assert_eq!(seq("python3 manage_acme.py migrate"), "python_script");
         assert_eq!(sanitize_action_sequence("git_add.acme.git_push").unwrap(), "git_add.git_push");
         assert_eq!(sanitize_action_sequence("hunter2"), None);
+    }
+
+    #[test]
+    fn only_migration_commands_count_as_migrations() {
+        let family = |command: &str| parse_shell_actions(command).family();
+        for command in [
+            "sqlite3 app.db 'select 1'",
+            "psql -c 'select 1'",
+            "mysql -e 'show tables'",
+            "redis-cli get k",
+            "npx prisma generate",
+            "alembic history",
+            "sqlx prepare",
+        ] {
+            assert_eq!(family(command), "db_ops", "{command}");
+        }
+        for command in [
+            "npx prisma migrate deploy",
+            "alembic upgrade head",
+            "sqlx migrate run",
+            "diesel migration run",
+            "npm run migrate",
+        ] {
+            assert_eq!(family(command), "db_migrate", "{command}");
+        }
     }
 
     #[test]
