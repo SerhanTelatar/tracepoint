@@ -3,6 +3,7 @@
 Tracepoint stores all state in a local SQLite database (`~/.tracepoint/tracepoint.db`) managed via forward-only transactional SQL migrations recorded in `schema_migrations`:
 
 - **v1 (`v001_initial.sql`):** Core `sessions`, `events`, `observations`, `patterns`, `opportunities` tables and indexes.
+- **v3 (`v003_adoptions.sql`):** Adds the `adoptions` table.
 - **v2 (`v002_multi_provider.sql`):** Additive, backward-compatible migration adding multi-provider envelope fields, host/runtime separation, cross-surface deduplication index, and per-provider pattern attribution.
 
 ## Tables
@@ -40,7 +41,7 @@ Stores normalized lifecycle and tool metadata (default retention: **30 days**).
 | `timestamp` | `TEXT NOT NULL` | RFC 3339 UTC timestamp |
 | `tool_category` | `TEXT` | 12 canonical categories (`file_read`, `file_write`, `shell_execution`, `test_execution`, `build_execution`, `search`, `browser_interaction`, `git_operation`, `mcp_execution`, `subagent_delegation`, `planning`, `model_request`) + `other` |
 | `status` / `outcome` | `TEXT` | `success`, `failure`, `interrupted`, or `unknown` |
-| `metadata_json` | `TEXT NOT NULL` | Strictly allowlisted scalar metadata (`task_category`, `task_action`, `task_subject`, `workflow_signature`, `correction_signal`, `intent_fingerprint`, `command_family`, `file_group`, `error_class`, `tool_use_hash`, etc.) |
+| `metadata_json` | `TEXT NOT NULL` | Strictly allowlisted scalar metadata (`task_category`, `task_action`, `task_subject`, `workflow_signature`, `correction_signal`, `intent_fingerprint`, `command_family`, `action_seq` (dot-separated closed-vocabulary shell actions), `action_last`, `skill_load` (only names Tracepoint issued, `tp-<12-hex>`), `file_group`, `error_class`, `tool_use_hash`, etc.) |
 | `schema_version` | `INTEGER NOT NULL` | Canonical envelope version (`2` for new events, `1` for migrated v1 rows) |
 | `provider_surface`, `runtime_provider`, `host_application`, `execution_surface` | `TEXT` | Attribution and host/runtime separation fields |
 | `provider_event_type` | `TEXT` | Original provider event name (e.g., `PostToolUseFailure`, `afterShellExecution`, `tool.execute.after`) |
@@ -53,8 +54,10 @@ Stores compact per-session analytical findings derived deterministically from `e
 
 Observation types:
 - `repeated_failure` (`directly_observed`)
-- `retry_loop` (`inferred`)
-- `recurring_workflow` (`directly_observed`)
+- `retry_loop` (`inferred` — the same action fails at least twice in a row; it ends at the first success)
+- `recurring_workflow` (command families are `directly_observed`; prompt categories are `inferred` from keywords). Context only: never the basis of a suggestion.
+- `action_workflow` (`directly_observed` — a sequence of concrete shell actions that recurs in at least 3 sessions)
+- `first_attempt_failure` (`inferred` — a session's first run of a command failed; tests, builds and linters are excluded)
 - `recurring_task_intent` (`inferred` — semantic `Action × Subject` signature from transient prompt signals)
 - `workflow_sequence` (`inferred` — multi-step loops such as `ui_edit_verify_loop`, `edit_test_fix_loop`, `api_doc_sync_loop`, `env_dependency_troubleshoot_loop`)
 - `repeated_correction` (`inferred`)
@@ -75,3 +78,7 @@ Stores evidence-gated tool recommendations and opportunity hypotheses (**retaine
 - `recommended_tool_proposal` & `personal_workflow_benefit` (primary personal speedup)
 - `product_potential` & `market_demand_notice` (`"External market demand has not been validated."`)
 - `why_worth_solving`, `what_remains_uncertain`, `why_not_worth_building`
+- `workflow` (observed actions, common step orders, session count, share of runs with a failed step)
+
+### `adoptions`
+One row per adopted opportunity: the skill name, the workflow's actions, the adoption time and the baseline runs (step counts, failures and seconds only). The baseline is stored because the events behind it expire after 30 days.

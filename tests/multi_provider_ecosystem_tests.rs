@@ -352,7 +352,7 @@ fn v1_database_migrates_cleanly_to_v2_preserving_existing_rows() {
     let db = Database::open(&db_path).unwrap();
     db.integrity_check().unwrap();
     let stats = db.stats().unwrap();
-    assert_eq!(stats.schema_version, 2);
+    assert_eq!(stats.schema_version, 3);
     assert_eq!(stats.sessions_count, 1);
     assert_eq!(stats.events_count, 1);
 

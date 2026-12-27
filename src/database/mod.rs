@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::config::restrict_file_permissions;
 use models::{
-    EventRecord, ObservationRecord, OpportunityEvidence, OpportunityRecord, OpportunityStatus,
+    AdoptionRecord,     EventRecord, ObservationRecord, OpportunityEvidence, OpportunityRecord, OpportunityStatus,
     PatternRecord, SessionRecord,
 };
 
@@ -508,6 +508,7 @@ impl Database {
                         confidence, status, dismissed_observation_count, created_at, updated_at
                  FROM opportunities
                  ORDER BY CASE status
+                     WHEN 'adopted' THEN 0
                      WHEN 'confirmed' THEN 0
                      WHEN 'investigating' THEN 1
                      WHEN 'suggested' THEN 2
@@ -518,6 +519,52 @@ impl Database {
             for row in rows {
                 out.push(row?);
             }
+        }
+        Ok(out)
+    }
+
+    /// Stores an adoption. An existing one keeps its original baseline, which
+    /// cannot be measured again. Returns whether it was new.
+    pub fn insert_adoption(&self, adoption: &AdoptionRecord) -> Result<bool> {
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO adoptions
+                (opportunity_id, skill_name, actions_json, baseline_json, adopted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                adoption.opportunity_id,
+                adoption.skill_name,
+                serde_json::to_string(&adoption.actions)?,
+                serde_json::to_string(&adoption.baseline)?,
+                adoption.adopted_at,
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    pub fn list_adoptions(&self) -> Result<Vec<AdoptionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT opportunity_id, skill_name, actions_json, baseline_json, adopted_at
+             FROM adoptions ORDER BY adopted_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (opportunity_id, skill_name, actions, baseline, adopted_at) = row?;
+            out.push(AdoptionRecord {
+                opportunity_id,
+                skill_name,
+                actions: serde_json::from_str(&actions)?,
+                baseline: serde_json::from_str(&baseline)?,
+                adopted_at,
+            });
         }
         Ok(out)
     }
@@ -673,6 +720,7 @@ fn map_opportunity_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OpportunityR
             recommended_tool_proposal: String::new(),
             personal_workflow_benefit: String::new(),
             product_potential: String::new(),
+            workflow: None,
         });
     Ok(OpportunityRecord {
         id: row.get(0)?,

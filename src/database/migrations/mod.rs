@@ -21,6 +21,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "multi_provider_envelope",
         sql: include_str!("v002_multi_provider.sql"),
     },
+    Migration {
+        version: 3,
+        name: "adoptions",
+        sql: include_str!("v003_adoptions.sql"),
+    },
 ];
 
 pub fn run_migrations(conn: &mut Connection) -> Result<usize> {

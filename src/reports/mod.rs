@@ -90,6 +90,7 @@ pub fn generate_weekly_report(
                         | "possible_workaround"
                         | "api_turn_failure"
                         | "edit_thrash_loop"
+                        | "first_attempt_failure"
                 )
         })
         .collect();
@@ -102,6 +103,7 @@ pub fn generate_weekly_report(
                 && matches!(
                     p.observation_type.as_str(),
                     "recurring_workflow"
+                        | "action_workflow"
                         | "recurring_task_intent"
                         | "workflow_sequence"
                         | "repeated_style_instruction"
@@ -428,6 +430,8 @@ fn humanize_pattern_title(pat: &PatternRecord) -> String {
         "recurring_task_intent" => "Recurring task intent",
         "workflow_sequence" => "Recurring workflow loop",
         "recurring_workflow" => "Recurring workflow",
+        "action_workflow" => "Recurring action sequence",
+        "first_attempt_failure" => "First attempt keeps failing",
         _ => "Recurring pattern",
     };
     format!("{}: {}", label, pat.category)
@@ -455,6 +459,10 @@ fn derive_evidence_priorities(
             "repeated_failure" => format!(
                 "Investigate recurring `{}` failures ({} observations across {} sessions, {} project(s){}) to determine if a shared root cause or pre-check can prevent them.",
                 pat.category, pat.observation_count, pat.distinct_sessions, pat.affected_project_count, provider_note
+            ),
+            "first_attempt_failure" => format!(
+                "Find out why the first `{}` of a session failed in {} session(s){}, and give agents the working invocation.",
+                pat.category, pat.distinct_sessions, provider_note
             ),
             "retry_loop" => format!(
                 "Examine why `{}` triggered {} inferred retry loops across {} sessions{}; verify whether missing feedback or environment setup causes repeated attempts.",

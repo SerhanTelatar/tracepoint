@@ -4,6 +4,8 @@
 //! calling any LLM or generating embeddings. Clearly distinguishes directly
 //! observed facts from inferred behavioral signals.
 
+pub mod mining;
+
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -11,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::config::{hex_encode, AnalysisConfig, AppConfig};
-use crate::database::models::{EventRecord, ObservationBasis, ObservationRecord, SessionRecord};
+use crate::database::models::{EventRecord, ObservationBasis, ObservationRecord, PatternRecord, SessionRecord};
 use crate::database::Database;
 use crate::opportunities::evaluate_opportunities;
 use crate::patterns::aggregate_patterns;
@@ -29,17 +31,22 @@ pub fn run_full_analysis(db: &mut Database, config: &AppConfig) -> Result<Analys
     let sessions = db.list_sessions(None)?;
     let events = db.list_events(None)?;
 
-    let observations = detect_observations(&sessions, &events, &config.analysis);
+    let mut observations = detect_observations(&sessions, &events, &config.analysis);
+    let mined = mining::mine(&mining::build_traces(&sessions, &events));
+    observations.extend(mined.observations);
     let observations_upserted = db.upsert_observations(&observations)?;
 
     // Aggregate over ALL retained observations (including those older than event retention).
     let all_observations = db.list_observations(None)?;
-    let patterns = aggregate_patterns(&all_observations, &config.opportunities);
+    let mut patterns = aggregate_patterns(&all_observations, &config.opportunities);
+    for pattern in &mut patterns {
+        judge_mined_pattern(pattern, &mined.evidence);
+    }
     let patterns_upserted = db.upsert_patterns(&patterns)?;
 
     let all_patterns = db.list_patterns(true)?;
     let opportunities_evaluated =
-        evaluate_opportunities(db, &all_patterns, &config.opportunities)?;
+        evaluate_opportunities(db, &all_patterns, &mined.evidence, &config.opportunities)?;
 
     Ok(AnalysisSummary {
         observations_upserted,
@@ -47,6 +54,35 @@ pub fn run_full_analysis(db: &mut Database, config: &AppConfig) -> Result<Analys
         opportunities_evaluated,
     })
 }
+
+/// Mined patterns are judged on the evidence behind them, which one observation
+/// per session does not carry.
+fn judge_mined_pattern(
+    pattern: &mut PatternRecord,
+    evidence: &HashMap<String, mining::WorkflowEvidence>,
+) {
+    if !matches!(
+        pattern.observation_type.as_str(),
+        "action_workflow" | "first_attempt_failure"
+    ) {
+        return;
+    }
+    let reason = match evidence.get(&pattern.fingerprint) {
+        None => "No longer recurs in the retained events, or is now part of a longer workflow.",
+        Some(found) => {
+            let only_git = found.actions.iter().all(|a| a.starts_with("git_"));
+            if found.trouble_rate >= ROUTINE_TROUBLE_RATE || (found.actions.len() > 2 && !only_git) {
+                return;
+            }
+            "Short or git-only sequence that rarely fails; a skill for it would save little."
+        }
+    };
+    pattern.is_noise = true;
+    pattern.noise_reason = Some(reason.to_string());
+}
+
+/// Below this share of troubled runs, a simple sequence is just routine.
+const ROUTINE_TROUBLE_RATE: f64 = 0.1;
 
 /// Pure deterministic function mapping sessions + events to compact observations.
 pub fn detect_observations(
@@ -138,7 +174,7 @@ pub(crate) fn make_fingerprint(obs_type: &str, category: &str, detail_key: &str)
     format!("fp_{}", hex_encode(&hasher.finalize()[..8]))
 }
 
-fn make_observation_id(fingerprint: &str, session_id: &str, slot: &str) -> String {
+pub(crate) fn make_observation_id(fingerprint: &str, session_id: &str, slot: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"tracepoint:obs:v1:");
     hasher.update(fingerprint.as_bytes());
@@ -525,6 +561,13 @@ fn detect_repeated_corrections(
     }
 }
 
+fn fallback_tool(category: &str) -> &str {
+    match category {
+        "git_operation" | "test_execution" | "build_execution" | "shell_command" => "shell_execution",
+        other => other,
+    }
+}
+
 /// E. Possible workarounds (inferred): a non-interrupt tool failure followed closely
 /// by switching to a different tool category (e.g. falling back from `mcp_tool` or
 /// `file_write` to `shell_command`) that succeeds.
@@ -562,7 +605,9 @@ fn detect_possible_workarounds(
             let Some(cand_cat) = candidate.tool_category.as_deref() else {
                 continue;
             };
-            if cand_cat == fail_cat || cand_cat == "file_read" || cand_cat == "search" {
+            // Git, tests and builds are shell commands too; moving between them is
+            // ordinary work, not a switch to another tool.
+            if fallback_tool(cand_cat) == fallback_tool(fail_cat) || cand_cat == "file_read" || cand_cat == "search" {
                 continue;
             }
             if let Some(cand_ts) = parse_ts(&candidate.timestamp) {

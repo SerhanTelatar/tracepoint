@@ -1,5 +1,6 @@
 //! Domain models persisted in SQLite (schema v1 + v2 multi-provider extensions).
 
+use crate::analysis::mining::{Run, WorkflowEvidence};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -221,6 +222,8 @@ pub enum OpportunityStatus {
     Dismissed,
     Investigating,
     Confirmed,
+    /// A skill for it is in use; `tracepoint impact` measures the effect.
+    Adopted,
 }
 
 impl OpportunityStatus {
@@ -230,6 +233,7 @@ impl OpportunityStatus {
             Self::Dismissed => "dismissed",
             Self::Investigating => "investigating",
             Self::Confirmed => "confirmed",
+            Self::Adopted => "adopted",
         }
     }
 
@@ -239,6 +243,7 @@ impl OpportunityStatus {
             "dismissed" => Some(Self::Dismissed),
             "investigating" => Some(Self::Investigating),
             "confirmed" => Some(Self::Confirmed),
+            "adopted" => Some(Self::Adopted),
             _ => None,
         }
     }
@@ -430,6 +435,19 @@ pub struct OpportunityEvidence {
     pub personal_workflow_benefit: String,
     #[serde(default)]
     pub product_potential: String,
+    /// Present when the opportunity rests on an observed action sequence.
+    #[serde(default)]
+    pub workflow: Option<WorkflowEvidence>,
+}
+
+/// A workflow the developer chose to change, with its runs up to that moment.
+#[derive(Debug, Clone)]
+pub struct AdoptionRecord {
+    pub opportunity_id: String,
+    pub skill_name: String,
+    pub actions: Vec<String>,
+    pub baseline: Vec<Run>,
+    pub adopted_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

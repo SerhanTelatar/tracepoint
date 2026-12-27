@@ -9,9 +9,10 @@
 use anyhow::Result;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+use crate::analysis::mining::WorkflowEvidence;
 use crate::config::{hex_encode, OpportunityThresholdConfig};
 use crate::database::models::{
     ConfidenceLevel, OpportunityEvidence, OpportunityRecord, OpportunityStatus, PatternRecord,
@@ -24,6 +25,7 @@ pub const MARKET_DEMAND_NOTICE: &str = "External market demand has not been vali
 pub fn evaluate_opportunities(
     db: &mut Database,
     patterns: &[PatternRecord],
+    mined: &HashMap<String, WorkflowEvidence>,
     thresholds: &OpportunityThresholdConfig,
 ) -> Result<usize> {
     let now = Utc::now().to_rfc3339();
@@ -65,7 +67,7 @@ pub fn evaluate_opportunities(
         };
 
         let confidence = opportunity_confidence(pattern);
-        let (title, description, evidence) = build_opportunity_narrative(pattern);
+        let (title, description, evidence) = build_opportunity_narrative(pattern, mined.get(&pattern.fingerprint));
 
         let record = OpportunityRecord {
             id: opp_id,
@@ -123,10 +125,10 @@ pub fn qualifies_for_opportunity(
     if pattern.observation_type == "api_turn_failure" {
         return false;
     }
-    // Words in a prompt say what it mentions, not what was done. They are context,
-    // not evidence of repeated work: neither a prompt category nor a subject
-    // without a recognized action (`work_*`) justifies a tool.
-    if pattern.category.starts_with("task:")
+    // Command families and words in a prompt are context, not evidence of repeated
+    // work: using git in many sessions, or mentioning a topic without a recognized
+    // action (`work_*`), justifies no tool. Repeated action sequences do.
+    if pattern.observation_type == "recurring_workflow"
         || (pattern.observation_type == "recurring_task_intent"
             && pattern.category.starts_with("work_"))
     {
@@ -136,13 +138,6 @@ pub fn qualifies_for_opportunity(
         || pattern.distinct_sessions < thresholds.min_sessions
         || pattern.distinct_days < thresholds.min_days
     {
-        return false;
-    }
-
-    // Generic coarse workflows require cross-project recurrence; concrete semantic
-    // task intents, workflow loops, and explicit friction patterns qualify directly
-    // (at minimum as personal developer-tool / automation recommendations).
-    if pattern.observation_type == "recurring_workflow" && pattern.affected_project_count < 2 {
         return false;
     }
 
@@ -423,10 +418,59 @@ fn recommend_for_semantic_category(pattern: &PatternRecord) -> Option<ToolRecomm
     None
 }
 
+/// Recommendation for an observed action sequence, or a command whose first
+/// attempt keeps failing.
+fn recommend_for_workflow(pattern: &PatternRecord, workflow: &WorkflowEvidence) -> ToolRecommendation {
+    let steps = workflow.actions.join(" → ");
+    let trouble = (workflow.trouble_rate * 100.0).round();
+    let product_potential =
+        "Personal workflow evidence only; nothing here shows that others need it.".to_string();
+    if pattern.observation_type == "first_attempt_failure" {
+        return ToolRecommendation {
+            title: format!("Get `{}` right the first time", steps),
+            recurring_problem: format!(
+                "The first `{}` failed in {:.0}% of the {} session(s) that ran it.",
+                steps, trouble, workflow.sessions
+            ),
+            tool_kind: "reusable_skill",
+            tool_proposal: format!(
+                "Find out what the first `{}` gets wrong, then write the working invocation and its precondition into a short skill or rule.",
+                steps
+            ),
+            personal_benefit: "Removes a failed step that agents rediscover in new sessions.".to_string(),
+            product_potential,
+            why_worth_solving: "The same command keeps failing on first use, so the fix is not being remembered between sessions.".to_string(),
+            what_remains_uncertain: "Arguments and error text are not stored. A shell line reports one exit status, attributed here to its last action.".to_string(),
+            why_not_worth_building: "The failure may be expected, such as deleting something that is already gone.".to_string(),
+        };
+    }
+    ToolRecommendation {
+        title: format!("Skill for {}", steps),
+        recurring_problem: format!(
+            "The actions {} were run together in {} session(s); {:.0}% of runs had a failed step.",
+            steps, workflow.sessions, trouble
+        ),
+        tool_kind: "reusable_skill",
+        tool_proposal: format!("Write a skill that carries out {} with this project's exact commands and checks.", steps),
+        personal_benefit: "Agents follow the known procedure instead of working it out again.".to_string(),
+        product_potential,
+        why_worth_solving: "The same sequence of commands recurs across sessions.".to_string(),
+        what_remains_uncertain: "Arguments, script names and the reason for each run are not stored.".to_string(),
+        why_not_worth_building: "If runs rarely fail and need no explanation, a skill adds upkeep and saves little.".to_string(),
+    }
+}
+
+/// The name a skill must have for `tracepoint impact` to recognize it.
+pub fn skill_name_for(opportunity_id: &str) -> String {
+    opportunity_id.replacen("opp_", "tp-", 1)
+}
+
 fn build_opportunity_narrative(
     pattern: &PatternRecord,
+    workflow: Option<&WorkflowEvidence>,
 ) -> (String, String, OpportunityEvidence) {
-    let rec = recommend_for_semantic_category(pattern).unwrap_or_else(|| {
+    let mined = workflow.map(|w| recommend_for_workflow(pattern, w));
+    let rec = mined.or_else(|| recommend_for_semantic_category(pattern)).unwrap_or_else(|| {
         let human_cat = pattern.category.replace([':', '_'], " ");
         let multi_proj = pattern.affected_project_count >= 2;
         let product_note = if multi_proj {
@@ -568,6 +612,7 @@ fn build_opportunity_narrative(
         recommended_tool_proposal: rec.tool_proposal,
         personal_workflow_benefit: rec.personal_benefit,
         product_potential: rec.product_potential,
+        workflow: workflow.cloned(),
     };
 
     (rec.title, description, supporting_evidence)
@@ -625,6 +670,11 @@ pub fn render_tool_blueprint(opp: &OpportunityRecord) -> String {
         ev.market_demand_notice
     );
 
+    if let Some(workflow) = &ev.workflow {
+        render_workflow_plan(&mut md, opp, workflow);
+        return md;
+    }
+
     let _ = writeln!(md, "## 3. Ready-to-Use Action Plan (Solution Ladder)\n");
     match tool_kind {
         "agent_rule" => {
@@ -680,4 +730,36 @@ pub fn render_tool_blueprint(opp: &OpportunityRecord) -> String {
     );
 
     md
+}
+
+/// The part of a blueprint that rests on observed steps. It states only what was
+/// seen and leaves the exact commands to the agent, which can read the project.
+fn render_workflow_plan(md: &mut String, opp: &OpportunityRecord, workflow: &WorkflowEvidence) {
+    let ev = &opp.supporting_evidence;
+    let skill = skill_name_for(&opp.id);
+    let _ = writeln!(md, "## 3. Observed Steps\n");
+    let _ = writeln!(md, "- **Actions:** `{}`", workflow.actions.join("` → `"));
+    let _ = writeln!(md, "- **Sessions:** {}", workflow.sessions);
+    let _ = writeln!(
+        md,
+        "- **{}:** {:.0}%",
+        if workflow.actions.len() == 1 {
+            "Sessions whose first attempt failed"
+        } else {
+            "Runs with a failed step"
+        },
+        workflow.trouble_rate * 100.0
+    );
+    for variant in &workflow.variants {
+        let _ = writeln!(md, "- **Seen in this order:** {}", variant.join(" → "));
+    }
+    let _ = writeln!(md, "\n## 4. Build It\n");
+    let _ = writeln!(md, "1. Ask the developer which project and task this is, and read the project's scripts and docs until the real procedure is known. Tracepoint stores no commands, arguments or script names.");
+    let _ = writeln!(md, "2. Once the developer approves, record how the workflow goes today. Do this before the skill exists:\n\n   ```bash\n   tracepoint opportunities adopt {}\n   ```\n", opp.id);
+    let _ = writeln!(md, "3. Write a skill named exactly `{}`; Tracepoint recognizes it by that name. For Claude Code that is `.claude/skills/{}/SKILL.md`:\n", skill, skill);
+    let _ = writeln!(md, "   ```markdown\n   ---\n   name: {}\n   description: <when to use it, in the words the developer uses when asking for this task>\n   ---\n\n   <the steps in order, with exact commands, the directory to run them from and how to tell each one worked>\n   <what to do when a step fails>\n   <a final check that proves the workflow succeeded>\n   ```\n", skill);
+    let _ = writeln!(md, "4. After a week or two of normal work, check the effect with `tracepoint impact`.\n");
+    let _ = writeln!(md, "## 5. Open Questions & Guardrails\n");
+    let _ = writeln!(md, "- **What remains unknown:** {}", ev.what_remains_uncertain);
+    let _ = writeln!(md, "- **When NOT to build:** {}", ev.why_not_worth_building);
 }

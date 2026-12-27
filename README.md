@@ -160,6 +160,11 @@ tracepoint blueprint <OPPORTUNITY_ID>
 tracepoint opportunities investigate <OPPORTUNITY_ID>
 tracepoint opportunities confirm <OPPORTUNITY_ID>
 tracepoint opportunities dismiss <OPPORTUNITY_ID>
+
+# Before adding a skill for an observed workflow, record how it goes today
+tracepoint opportunities adopt <OPPORTUNITY_ID>
+# After a week or two, compare runs with the skill loaded and without it
+tracepoint impact
 ```
 
 ### 5. Use the portable Agent Skill (`SKILL.md`)

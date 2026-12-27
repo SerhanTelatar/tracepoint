@@ -256,6 +256,8 @@ fn classify_scope(
             | "workflow_sequence"
             | "repeated_style_instruction"
             | "edit_thrash_loop"
+            | "action_workflow"
+            | "first_attempt_failure"
     );
     let meets_thresholds = obs_count >= thresholds.min_observations
         && distinct_sessions >= thresholds.min_sessions
@@ -273,7 +275,7 @@ fn classify_scope(
             "market_opportunity_hypothesis"
         } else if (project_count >= 2 || provider_count >= 2) && distinct_sessions >= 2 {
             "reusable_tool_candidate"
-        } else if matches!(obs_type, "recurring_task_intent" | "workflow_sequence") {
+        } else if matches!(obs_type, "recurring_task_intent" | "workflow_sequence" | "action_workflow") {
             "personal_workflow"
         } else {
             "project_specific_issue"

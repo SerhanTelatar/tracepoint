@@ -35,6 +35,7 @@ Configured under `[retention]` in `~/.tracepoint/config.toml`:
 | Compact analytical observations (`observations`) | 90 days | Yes (`observations_days`) |
 | Aggregate patterns (`patterns`) | Retained | Removed only on `purge` |
 | Opportunities (`opportunities`) | Retained until deleted | Removed only on `purge` |
+| Adoptions and their baseline (`adoptions`) | Retained until deleted | Removed only on `purge` |
 
 ### Running Retention Cleanup
 

@@ -7,14 +7,14 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use crate::analysis::run_full_analysis;
+use crate::analysis::{mining, run_full_analysis};
 use crate::config::{AppConfig, TracepointPaths};
-use crate::database::models::OpportunityStatus;
+use crate::database::models::{AdoptionRecord, OpportunityStatus};
 use crate::database::Database;
 use crate::diagnostics::{run_doctor, CheckSeverity};
 use crate::ingestion::run_fail_open_ingest;
 use crate::logging;
-use crate::opportunities::{list_visible_opportunities, render_tool_blueprint};
+use crate::opportunities::{list_visible_opportunities, render_tool_blueprint, skill_name_for};
 use crate::privacy::contains_sensitive_material;
 use crate::providers::common::resolve_binary_path;
 use crate::providers::registry::ProviderRegistry;
@@ -144,6 +144,12 @@ pub enum Commands {
         output: Option<PathBuf>,
     },
 
+    /// Compare how adopted workflows go with their skill loaded and without it.
+    Impact {
+        /// Only this opportunity ID.
+        id: Option<String>,
+    },
+
     /// Inspect, export, or delete local Tracepoint data (`location`, `stats`, `export`, `delete`).
     Data {
         #[command(subcommand)]
@@ -246,7 +252,7 @@ pub enum ReportAction {
 
 #[derive(Debug, Args)]
 pub struct OpportunitiesArgs {
-    /// Filter listed opportunities by status (suggested, investigating, confirmed, dismissed).
+    /// Filter listed opportunities by status (suggested, investigating, confirmed, adopted, dismissed).
     #[arg(long)]
     pub status: Option<String>,
 
@@ -266,6 +272,8 @@ pub enum OpportunityAction {
     Investigate { id: String },
     /// Confirm an opportunity hypothesis (retained until manually deleted).
     Confirm { id: String },
+    /// Record how the workflow goes today, before you add a skill for it (see `tracepoint impact`).
+    Adopt { id: String },
     /// Reset an opportunity back to suggested status.
     Reset { id: String },
 }
@@ -314,6 +322,7 @@ pub fn execute(cli: Cli) -> Result<()> {
         } => cmd_patterns(&paths, include_noise, observation_type, no_refresh),
         Commands::Opportunities(args) => cmd_opportunities(&paths, args),
         Commands::Blueprint { id, output } => cmd_blueprint(&paths, &id, output.as_deref()),
+        Commands::Impact { id } => cmd_impact(&paths, id.as_deref()),
         Commands::Data { action } => cmd_data(&paths, action),
         Commands::Analyze => cmd_analyze(&paths),
         Commands::Cleanup { dry_run } => cmd_cleanup(&paths, dry_run),
@@ -980,11 +989,15 @@ fn cmd_opportunities(paths: &TracepointPaths, args: OpportunitiesArgs) -> Result
     let config = AppConfig::load_or_default(paths)?;
     let mut db = Database::open(&paths.db_file)?;
 
+    if let Some(OpportunityAction::Adopt { id }) = &args.action {
+        return cmd_adopt(&mut db, &config, id);
+    }
     if let Some(action) = args.action {
         let (id, new_status) = match action {
             OpportunityAction::Dismiss { id } => (id, OpportunityStatus::Dismissed),
             OpportunityAction::Investigate { id } => (id, OpportunityStatus::Investigating),
             OpportunityAction::Confirm { id } => (id, OpportunityStatus::Confirmed),
+            OpportunityAction::Adopt { id } => (id, OpportunityStatus::Adopted),
             OpportunityAction::Reset { id } => (id, OpportunityStatus::Suggested),
         };
         let updated = db.update_opportunity_status(&id, new_status, &Utc::now().to_rfc3339())?;
@@ -1006,7 +1019,7 @@ fn cmd_opportunities(paths: &TracepointPaths, args: OpportunitiesArgs) -> Result
     if let Some(ref status_str) = args.status {
         if OpportunityStatus::parse(status_str).is_none() {
             bail!(
-                "Invalid status '{}'. Expected: suggested, investigating, confirmed, or dismissed.",
+                "Invalid status '{}'. Expected: suggested, investigating, confirmed, adopted, or dismissed.",
                 status_str
             );
         }
@@ -1058,6 +1071,84 @@ fn cmd_opportunities(paths: &TracepointPaths, args: OpportunitiesArgs) -> Result
         println!("  Build brief:             tracepoint blueprint {}", opp.id);
     }
 
+    Ok(())
+}
+
+fn cmd_adopt(db: &mut Database, config: &AppConfig, id: &str) -> Result<()> {
+    let _ = run_full_analysis(db, config)?;
+    let Some(opp) = db.get_opportunity(id)? else {
+        bail!("Opportunity '{}' not found.", id);
+    };
+    let Some(workflow) = opp.supporting_evidence.workflow else {
+        bail!(
+            "Opportunity '{}' does not rest on observed command steps, so its effect cannot be measured. Use `tracepoint opportunities confirm {}` to keep it.",
+            id,
+            id
+        );
+    };
+    let traces = mining::build_traces(&db.list_sessions(None)?, &db.list_events(None)?);
+    let adoption = AdoptionRecord {
+        opportunity_id: id.to_string(),
+        skill_name: skill_name_for(id),
+        baseline: mining::baseline_runs(&traces, &workflow.actions),
+        actions: workflow.actions,
+        adopted_at: Utc::now().to_rfc3339(),
+    };
+    let is_new = db.insert_adoption(&adoption)?;
+    db.update_opportunity_status(id, OpportunityStatus::Adopted, &Utc::now().to_rfc3339())?;
+    if is_new {
+        println!(
+            "Adopted '{}' with a baseline of {} run(s).",
+            id,
+            adoption.baseline.len()
+        );
+    } else {
+        println!("'{}' was adopted before; its original baseline is kept.", id);
+    }
+    println!("Name the skill exactly `{}`, then check `tracepoint impact` after a week or two.", adoption.skill_name);
+    Ok(())
+}
+
+fn cmd_impact(paths: &TracepointPaths, id: Option<&str>) -> Result<()> {
+    let db = Database::open(&paths.db_file)?;
+    let mut adoptions = db.list_adoptions()?;
+    adoptions.retain(|a| id.is_none_or(|id| a.opportunity_id == id));
+    if adoptions.is_empty() {
+        println!("Nothing adopted yet. Pick one with `tracepoint opportunities`, then run `tracepoint opportunities adopt <id>`.");
+        return Ok(());
+    }
+    let traces = mining::build_traces(&db.list_sessions(None)?, &db.list_events(None)?);
+    for adoption in adoptions {
+        let adopted_at = chrono::DateTime::parse_from_rfc3339(&adoption.adopted_at)?.timestamp();
+        let impact = mining::measure_impact(
+            &traces,
+            &adoption.actions,
+            &adoption.skill_name,
+            adopted_at,
+            &adoption.baseline,
+        );
+        println!("{} ({})", adoption.skill_name, adoption.actions.join(" → "));
+        println!("  Verdict: {}", impact.verdict.as_str());
+        for (label, side) in [("With skill", &impact.loaded), ("Without", &impact.without)] {
+            if side.runs == 0 {
+                println!("  {:<11} no runs", label);
+                continue;
+            }
+            println!(
+                "  {:<11} {} run(s) | median {} steps, {} steps before starting, {:.1} min elapsed | {:.2} failed steps per run",
+                label, side.runs, side.span, side.discovery, side.seconds / 60.0, side.failures
+            );
+        }
+        println!("  Since adoption, {} run(s) did not load the skill.", impact.not_loaded);
+        if !impact.compares_with_before {
+            println!("  Few runs predate adoption, so \"without\" includes later runs that skipped the skill; those tend to be easier.");
+        }
+        if impact.verdict == mining::Verdict::Insufficient {
+            println!("  Each side needs at least {} runs.", mining::MIN_RUNS);
+        }
+        println!();
+    }
+    println!("This compares observed runs; other changes in the same period can also explain a difference. Elapsed time includes waiting for you. Runs since adoption cover only events still retained.");
     Ok(())
 }
 
