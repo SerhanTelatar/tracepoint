@@ -22,7 +22,7 @@ When a prompt or tool event arrives on `stdin`:
 1. **Code and literal stripping:** Fenced code blocks, inline code spans, URLs, and absolute paths are stripped from prompt text before scanning.
 2. **Closed-vocabulary classification:** Only fixed enum strings (such as `debugging`, `testing`, `cargo_test`, `compile_or_type_error`, `retry_after_failure`) are emitted.
 3. **Salted hashing:** `cwd` and `session_id` are hashed with SHA-256 using a per-installation random `local_salt` stored in `~/.tracepoint/config.toml` (mode `0600`). Intent fingerprints hash only closed-vocabulary tags + `local_salt`, making prompt reconstruction infeasible.
-4. **Final Metadata Guard:** `privacy::sanitize_metadata_map` filters every stored metadata map against an explicit key allowlist (`ALLOWED_METADATA_KEYS`), drops nested values, caps string lengths at 64 ASCII identifier characters, and rejects any value matching secret or path patterns.
+4. **Final Metadata Guard:** `privacy::sanitize_metadata_map` filters every stored metadata map against an explicit key allowlist (`ALLOWED_METADATA_KEYS`), drops nested values, caps string lengths at 64 ASCII identifier characters (`action_seq` is instead validated token by token against the fixed action vocabulary), and rejects any value matching secret or path patterns.
 
 ## 3. Retention Policy
 

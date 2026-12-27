@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 
 use crate::config::TracepointPaths;
 use crate::database::models::CanonicalToolCategory;
+use crate::privacy::actions::{parse_shell_actions, tracepoint_skill_name};
 use crate::privacy::{
     canonical_category_for_command_family, classify_canonical_tool, classify_file_group_transient,
-    classify_shell_command_transient, hash_provider_event_id, hash_tool_use_id,
+    hash_provider_event_id, hash_tool_use_id,
 };
 
 pub const MANAGED_FLAG: &str = "--managed-by tracepoint";
@@ -181,6 +182,43 @@ pub fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
+/// Records the closed command family and action sequence of a shell command and
+/// returns its canonical category. The command itself is discarded.
+pub fn attach_shell_signals(
+    command: &str,
+    event_meta: &mut Map<String, Value>,
+) -> CanonicalToolCategory {
+    let parsed = parse_shell_actions(command);
+    let family = parsed.family();
+    event_meta.insert(
+        "command_family".to_string(),
+        Value::String(family.to_string()),
+    );
+    if let Some(seq) = parsed.encode() {
+        event_meta.insert("action_seq".to_string(), Value::String(seq));
+        event_meta.insert(
+            "action_last".to_string(),
+            Value::Bool(parsed.ends_with_action),
+        );
+    }
+    canonical_category_for_command_family(family)
+}
+
+fn attach_skill_load(name: Option<String>, event_meta: &mut Map<String, Value>) {
+    if let Some(name) = name {
+        event_meta.insert("skill_load".to_string(), Value::String(name));
+    }
+}
+
+/// Agents without a skill tool load a skill by reading `<name>/SKILL.md`.
+fn skill_from_path(path: &str) -> Option<String> {
+    let mut parts = path.rsplit(['/', '\\']);
+    if parts.next()? != "SKILL.md" {
+        return None;
+    }
+    tracepoint_skill_name(parts.next()?)
+}
+
 /// Transiently classifies tool name + tool input into a canonical tool category
 /// and safe closed-vocabulary metadata without persisting arguments or paths.
 pub fn extract_canonical_tool_signals(
@@ -212,6 +250,12 @@ pub fn extract_canonical_tool_signals(
     }
 
     if let Some(Value::Object(obj)) = tool_input {
+        if tool_name.is_some_and(|t| t.eq_ignore_ascii_case("skill")) {
+            let name = ["skill", "name", "id"]
+                .iter()
+                .find_map(|key| obj.get(*key).and_then(Value::as_str));
+            attach_skill_load(name.and_then(tracepoint_skill_name), event_meta);
+        }
         if category == CanonicalToolCategory::ShellExecution {
             if let Some(cmd) = obj
                 .get("command")
@@ -219,12 +263,7 @@ pub fn extract_canonical_tool_signals(
                 .or_else(|| obj.get("CommandLine"))
                 .and_then(Value::as_str)
             {
-                let family = classify_shell_command_transient(cmd);
-                category = canonical_category_for_command_family(family);
-                event_meta.insert(
-                    "command_family".to_string(),
-                    Value::String(family.to_string()),
-                );
+                category = attach_shell_signals(cmd, event_meta);
             }
         } else if matches!(
             category,
@@ -239,6 +278,7 @@ pub fn extract_canonical_tool_signals(
                 .or_else(|| obj.get("notebook_path"))
                 .and_then(Value::as_str);
             if let Some(path) = path_opt {
+                attach_skill_load(skill_from_path(path), event_meta);
                 let group = classify_file_group_transient(path);
                 event_meta.insert("file_group".to_string(), Value::String(group.to_string()));
             }
@@ -258,6 +298,11 @@ pub fn attach_prompt_signals(
     event_meta: &mut Map<String, Value>,
     discriminator: &mut String,
 ) {
+    // A typed `/tp-…` command loads that skill without a tool call.
+    if let Some(command) = prompt_text.trim().strip_prefix('/') {
+        let name = command.split_whitespace().next().and_then(tracepoint_skill_name);
+        attach_skill_load(name, event_meta);
+    }
     let signals = crate::privacy::classify_prompt_transient(prompt_text, salt);
     event_meta.insert(
         "task_category".to_string(),

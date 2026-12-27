@@ -97,6 +97,16 @@ function emit(eventType, payload) {{
   }}
 }}
 
+// Only what `tracepoint ingest` classifies; it discards these values after reading them.
+function toolArgs(tool, args) {{
+  if (tool === "bash" && args?.command) return {{ command: String(args.command) }};
+  if (tool === "skill" && args?.name) return {{ name: String(args.name) }};
+  return undefined;
+}}
+
+// The after hook may omit the arguments, so they are kept in memory from the before hook.
+const pending = new Map();
+
 export const TracepointPlugin = async (context) => {{
   const cwd = context?.directory || context?.worktree || process.cwd();
   return {{
@@ -110,22 +120,37 @@ export const TracepointPlugin = async (context) => {{
         }});
       }}
     }},
-    "tool.execute.before": async (input) => {{
+    "tool.execute.before": async (input, output) => {{
+      const args = toolArgs(input?.tool, output?.args ?? input?.args);
+      if (input?.callID && args) {{
+        // Bounded: a call that never finishes must not accumulate.
+        if (pending.size >= 256) pending.delete(pending.keys().next().value);
+        pending.set(input.callID, args);
+      }}
       emit("tool.execute.before", {{
         sessionID: input?.sessionID || "opencode",
         callID: input?.callID,
         cwd,
         tool: input?.tool,
-        args: input?.tool === "bash" ? {{ command: input?.args?.command }} : undefined
+        args
       }});
     }},
     "tool.execute.after": async (input, output) => {{
+      const args = toolArgs(input?.tool, input?.args) ?? pending.get(input?.callID);
+      pending.delete(input?.callID);
+      const exit = output?.metadata?.exit;
+      const error = output?.error
+        ? String(output.error?.message ?? output.error).slice(0, 200)
+        : typeof exit === "number" && exit !== 0
+          ? `exit code ${{exit}}`
+          : undefined;
       emit("tool.execute.after", {{
         sessionID: input?.sessionID || "opencode",
         callID: input?.callID,
         cwd,
         tool: input?.tool,
-        error: output?.error ? String(output.error).slice(0, 200) : undefined
+        args,
+        error
       }});
     }}
   }};

@@ -275,6 +275,7 @@ impl Database {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                     evidence_strength = excluded.evidence_strength,
+                    basis = excluded.basis,
                     supporting_event_ids = excluded.supporting_event_ids,
                     summary = excluded.summary",
                 params![

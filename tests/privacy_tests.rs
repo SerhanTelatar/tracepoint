@@ -160,3 +160,45 @@ fn verbose_cli_logs_do_not_leak_sensitive_payload_data() {
     assert!(!stderr.contains("hunter2"));
     assert!(!stderr.contains("/Users/alice"));
 }
+
+#[test]
+fn shell_commands_leave_only_vocabulary_tokens_behind() {
+    let mut db = Database::open_in_memory().unwrap();
+    let commands = [
+        "cd /Users/alice/acme-client && ./acme-release.sh --token hunter2",
+        "npm run acme-internal-job && git push acme-remote acme-branch",
+        "gcloud --project acme-prod run deploy acme-api --set-env-vars KEY=hunter2",
+        "acmectl rotate sk-live-secret999999999 && python3 acme_job.py",
+        "xcrun simctl delete ACME-UDID; cat <<'EOF'\nacme heredoc body\nEOF",
+    ];
+    for (i, command) in commands.iter().enumerate() {
+        for event in ["PreToolUse", "PostToolUseFailure"] {
+            let payload = serde_json::json!({
+                "session_id": "s1",
+                "cwd": "/Users/alice/acme-client",
+                "hook_event_name": event,
+                "tool_name": "Bash",
+                "tool_use_id": format!("t{}", i),
+                "tool_input": {"command": command},
+                "error": "exit code 1",
+            });
+            ingest_payload_into_db(&mut db, ProviderKind::Claude, &payload.to_string(), None, "salt")
+                .unwrap();
+        }
+    }
+    // A skill that Tracepoint did not issue is a project detail too.
+    let skill = serde_json::json!({
+        "session_id": "s1", "cwd": "/w", "hook_event_name": "PostToolUse", "tool_name": "Skill",
+        "tool_use_id": "t-skill", "tool_input": {"skill": "acme-ship"},
+    });
+    ingest_payload_into_db(&mut db, ProviderKind::Claude, &skill.to_string(), None, "salt").unwrap();
+    tracepoint::analysis::run_full_analysis(&mut db, &tracepoint::config::AppConfig::default())
+        .unwrap();
+
+    let stored = dump_all_database_text(&db).to_lowercase();
+    for forbidden in ["acme", "hunter2", "alice", "sk-live", "udid", "heredoc"] {
+        assert!(!stored.contains(forbidden), "'{}' leaked:\n{}", forbidden, stored);
+    }
+    assert!(stored.contains("gcloud_run_deploy"));
+    assert!(stored.contains("xcrun_simctl_delete"));
+}

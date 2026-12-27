@@ -5,6 +5,7 @@ use chrono::DateTime;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::analysis::{is_opaque_target, retry_loop_fingerprint};
 use crate::config::{hex_encode, OpportunityThresholdConfig};
 use crate::database::models::{ConfidenceLevel, ObservationRecord, PatternRecord};
 
@@ -17,6 +18,10 @@ const ROUTINE_WORKFLOW_CATEGORIES: &[&str] = &[
     "command:file_inspect",
     "command:shell_other",
 ];
+
+/// Above this share of observations in one project, a pattern describes that
+/// project; a stray hit elsewhere does not make it a general problem.
+const MAX_PROJECT_SHARE: f64 = 0.8;
 
 /// Aggregates observations by fingerprint across sessions, days, projects, and providers.
 pub fn aggregate_patterns(
@@ -39,7 +44,7 @@ pub fn aggregate_patterns(
         let mut last_observed = first_item.timestamp.clone();
         let mut sessions = BTreeSet::new();
         let mut days = BTreeSet::new();
-        let mut projects = BTreeSet::new();
+        let mut project_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut provider_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut directly_observed_count = 0usize;
 
@@ -55,7 +60,7 @@ pub fn aggregate_patterns(
                 days.insert(day);
             }
             if item.project_id != "proj_unknown" {
-                projects.insert(item.project_id.clone());
+                *project_counts.entry(item.project_id.clone()).or_default() += 1;
             }
             *provider_counts.entry(item.provider.clone()).or_default() += 1;
             if item.basis == "directly_observed" {
@@ -66,7 +71,9 @@ pub fn aggregate_patterns(
         let obs_count = items.len();
         let distinct_sessions = sessions.len();
         let distinct_days = days.len().max(1);
-        let affected_projects: Vec<String> = projects.into_iter().collect();
+        let largest_project_share = project_counts.values().copied().max().unwrap_or(0) as f64
+            / project_counts.values().sum::<usize>().max(1) as f64;
+        let affected_projects: Vec<String> = project_counts.into_keys().collect();
         let affected_project_count = affected_projects.len();
         let provider_list: Vec<String> = provider_counts.keys().cloned().collect();
         let distinct_providers = provider_list.len();
@@ -80,6 +87,7 @@ pub fn aggregate_patterns(
         let (is_noise, noise_reason) = classify_noise(
             &first_item.observation_type,
             &first_item.category,
+            fingerprint,
             obs_count,
             distinct_sessions,
             distinct_days,
@@ -92,6 +100,7 @@ pub fn aggregate_patterns(
             distinct_sessions,
             distinct_days,
             affected_project_count,
+            largest_project_share,
             distinct_providers,
             thresholds,
         );
@@ -185,11 +194,24 @@ fn extract_utc_day(ts: &str) -> Option<String> {
 fn classify_noise(
     obs_type: &str,
     category: &str,
+    fingerprint: &str,
     obs_count: usize,
     distinct_sessions: usize,
     distinct_days: usize,
     distinct_providers: usize,
 ) -> (bool, Option<String>) {
+    if obs_type == "retry_loop" && fingerprint != retry_loop_fingerprint(category) {
+        return (
+            true,
+            Some("Recorded by an earlier rule that also counted unrelated commands as retries.".to_string()),
+        );
+    }
+    if matches!(obs_type, "repeated_failure" | "retry_loop") && is_opaque_target(category) {
+        return (
+            true,
+            Some("Unidentified commands grouped together; the failures need not share a cause.".to_string()),
+        );
+    }
     if obs_count <= 1 && distinct_sessions <= 1 {
         return (
             true,
@@ -213,12 +235,14 @@ fn classify_noise(
 
 /// Strictly distinguishes personal workflows, project-specific technical problems,
 /// reusable tool candidates, and market opportunity hypotheses.
+#[allow(clippy::too_many_arguments)]
 fn classify_scope(
     obs_type: &str,
     obs_count: usize,
     distinct_sessions: usize,
     distinct_days: usize,
     project_count: usize,
+    largest_project_share: f64,
     provider_count: usize,
     thresholds: &OpportunityThresholdConfig,
 ) -> &'static str {
@@ -245,7 +269,7 @@ fn classify_scope(
     }
 
     if is_actionable {
-        if meets_thresholds && project_count >= 2 {
+        if meets_thresholds && project_count >= 2 && largest_project_share <= MAX_PROJECT_SHARE {
             "market_opportunity_hypothesis"
         } else if (project_count >= 2 || provider_count >= 2) && distinct_sessions >= 2 {
             "reusable_tool_candidate"

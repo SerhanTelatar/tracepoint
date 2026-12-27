@@ -14,7 +14,7 @@ use crate::database::Database;
 use crate::diagnostics::{run_doctor, CheckSeverity};
 use crate::ingestion::run_fail_open_ingest;
 use crate::logging;
-use crate::opportunities::render_tool_blueprint;
+use crate::opportunities::{list_visible_opportunities, render_tool_blueprint};
 use crate::privacy::contains_sensitive_material;
 use crate::providers::common::resolve_binary_path;
 use crate::providers::registry::ProviderRegistry;
@@ -1012,7 +1012,7 @@ fn cmd_opportunities(paths: &TracepointPaths, args: OpportunitiesArgs) -> Result
         }
     }
 
-    let opportunities = db.list_opportunities(args.status.as_deref())?;
+    let opportunities = list_visible_opportunities(&db, &config.opportunities, args.status.as_deref())?;
     if opportunities.is_empty() {
         println!(
             "No candidate opportunities currently meet thresholds (>= {} observations, >= {} sessions, >= {} days).",

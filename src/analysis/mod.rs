@@ -15,6 +15,7 @@ use crate::database::models::{EventRecord, ObservationBasis, ObservationRecord, 
 use crate::database::Database;
 use crate::opportunities::evaluate_opportunities;
 use crate::patterns::aggregate_patterns;
+use crate::privacy::actions::{family_for_action, is_opaque_action, ACTION_SEPARATOR};
 
 #[derive(Debug, Clone)]
 pub struct AnalysisSummary {
@@ -126,7 +127,7 @@ fn parse_ts(ts: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn make_fingerprint(obs_type: &str, category: &str, detail_key: &str) -> String {
+pub(crate) fn make_fingerprint(obs_type: &str, category: &str, detail_key: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"tracepoint:fp:v1:");
     hasher.update(obs_type.as_bytes());
@@ -165,6 +166,45 @@ fn tool_target_label(ev: &EventRecord, meta: &Value) -> String {
     }
 }
 
+/// The targets a finished tool call exercised, and which of them a failure is
+/// attributed to.
+///
+/// A shell line reports one exit status. It is attributed to the line's last
+/// action, unless an inspection or cleanup command ran after it.
+struct ToolAttempt {
+    targets: Vec<String>,
+    blamed: Option<usize>,
+}
+
+fn tool_attempt(ev: &EventRecord, meta: &Value) -> ToolAttempt {
+    if let Some(seq) = meta_str(meta, "action_seq") {
+        let targets: Vec<String> = seq.split(ACTION_SEPARATOR).map(action_label).collect();
+        let blamed = meta_bool(meta, "action_last").then(|| targets.len() - 1);
+        return ToolAttempt { targets, blamed };
+    }
+    ToolAttempt {
+        targets: vec![tool_target_label(ev, meta)],
+        blamed: Some(0),
+    }
+}
+
+fn action_label(action: &str) -> String {
+    let family = family_for_action(action);
+    let category = crate::privacy::canonical_category_for_command_family(family).as_str();
+    format!("{}:{}", category, action)
+}
+
+/// Whether a target names something concrete. Two failures of an opaque target
+/// need not have anything in common.
+pub(crate) fn is_opaque_target(target: &str) -> bool {
+    let name = target.split(':').nth(1).unwrap_or("");
+    matches!(name, "shell_other" | "file_inspect") || is_opaque_action(name)
+}
+
+pub(crate) fn retry_loop_fingerprint(target: &str) -> String {
+    make_fingerprint("retry_loop", target, "consecutive_failures_v2")
+}
+
 /// A. Repeated failures (directly observed tool/command/build/test failures).
 fn detect_repeated_failures(
     session_id: &str,
@@ -183,7 +223,11 @@ fn detect_repeated_failures(
         if meta_bool(&meta, "is_interrupt") || ev.status.as_deref() == Some("interrupted") {
             continue;
         }
-        let target = tool_target_label(ev, &meta);
+        let attempt = tool_attempt(ev, &meta);
+        let target = match attempt.blamed {
+            Some(i) => attempt.targets[i].clone(),
+            None => "shell_execution:file_inspect".to_string(),
+        };
         let error_class = meta_str(&meta, "error_class")
             .unwrap_or("unknown_error")
             .to_string();
@@ -226,8 +270,9 @@ fn detect_repeated_failures(
     }
 }
 
-/// B. Retry loops (inferred): requires a failure followed by repeated attempts
-/// of the same tool/command family within `retry_window_seconds`.
+/// B. Retry loops (inferred): the same target fails, is run again and keeps
+/// failing within `retry_window_seconds`. The loop ends at its first success, so
+/// a single failure followed by normal use of the same command is not a loop.
 fn detect_retry_loops(
     session_id: &str,
     project_id: &str,
@@ -236,23 +281,25 @@ fn detect_retry_loops(
     config: &AnalysisConfig,
     out: &mut Vec<ObservationRecord>,
 ) {
-    let tool_events: Vec<(&EventRecord, String, bool)> = events
+    let attempts: Vec<(&EventRecord, ToolAttempt, bool)> = events
         .iter()
         .filter(|e| matches!(e.event_type.as_str(), "tool_succeeded" | "tool_failed"))
-        .map(|e| {
+        .filter_map(|e| {
             let meta = parse_meta(e);
-            let target = tool_target_label(e, &meta);
-            let is_failure =
-                e.event_type == "tool_failed" && !meta_bool(&meta, "is_interrupt");
-            (*e, target, is_failure)
+            if meta_bool(&meta, "is_interrupt") {
+                return None;
+            }
+            Some((*e, tool_attempt(e, &meta), e.event_type == "tool_failed"))
         })
         .collect();
 
     let mut seen_targets: BTreeSet<String> = BTreeSet::new();
 
-    for i in 0..tool_events.len() {
-        let (start_ev, ref target, start_failed) = tool_events[i];
-        if !start_failed || seen_targets.contains(target) {
+    for (i, (start_ev, start, start_failed)) in attempts.iter().enumerate() {
+        let Some(target) = start.blamed.map(|b| &start.targets[b]) else {
+            continue;
+        };
+        if !start_failed || is_opaque_target(target) || seen_targets.contains(target) {
             continue;
         }
         let Some(start_ts) = parse_ts(&start_ev.timestamp) else {
@@ -263,28 +310,33 @@ fn detect_retry_loops(
         let mut fail_count = 1usize;
         let mut last_ts = start_ev.timestamp.clone();
 
-        for (ev, next_target, next_failed) in tool_events.iter().skip(i + 1) {
-            if next_target != target {
+        for (ev, attempt, failed) in attempts.iter().skip(i + 1) {
+            let Some(at) = attempt.targets.iter().rposition(|t| t == target) else {
+                continue;
+            };
+            let Some(ts) = parse_ts(&ev.timestamp) else {
+                continue;
+            };
+            if (ts - start_ts).num_seconds() > config.retry_window_seconds {
+                break;
+            }
+            let failed_again = *failed && attempt.blamed == Some(at);
+            // The line failed for another reason; this target's own outcome is unknown.
+            if *failed && !failed_again {
                 continue;
             }
-            if let Some(ts) = parse_ts(&ev.timestamp) {
-                if (ts - start_ts).num_seconds() <= config.retry_window_seconds {
-                    cluster_ids.push(ev.id.clone());
-                    if *next_failed {
-                        fail_count += 1;
-                    }
-                    last_ts = ev.timestamp.clone();
-                } else {
-                    break;
-                }
+            cluster_ids.push(ev.id.clone());
+            last_ts = ev.timestamp.clone();
+            if !failed_again {
+                break;
             }
+            fail_count += 1;
         }
 
-        if cluster_ids.len() >= config.retry_min_attempts {
+        if fail_count >= 2 && cluster_ids.len() >= config.retry_min_attempts {
             seen_targets.insert(target.clone());
-            let fingerprint = make_fingerprint("retry_loop", target, "post_failure_retry");
+            let fingerprint = retry_loop_fingerprint(target);
             let id = make_observation_id(&fingerprint, session_id, "retry");
-            let strength = if fail_count >= 2 { 0.85 } else { 0.68 };
             let summary = format!(
                 "Inferred retry loop on '{}': {} attempts ({} failure(s)) within {}s",
                 target,
@@ -301,7 +353,7 @@ fn detect_retry_loops(
                 project_id: project_id.to_string(),
                 provider: provider.to_string(),
                 timestamp: last_ts,
-                evidence_strength: strength,
+                evidence_strength: 0.85,
                 basis: ObservationBasis::Inferred.as_str().to_string(),
                 supporting_event_ids: cluster_ids,
                 summary,
@@ -310,7 +362,8 @@ fn detect_retry_loops(
     }
 }
 
-/// C. Recurring workflows (directly observed task categories and command families per session).
+/// C. Recurring workflows: prompt categories (inferred from words in the prompt) and
+/// command families (directly observed).
 fn detect_recurring_workflows(
     session_id: &str,
     project_id: &str,
@@ -343,7 +396,7 @@ fn detect_recurring_workflows(
         let timestamp = evs.last().map(|e| e.timestamp.clone()).unwrap_or_default();
         let supporting_event_ids = evs.iter().map(|e| e.id.clone()).collect();
         let summary = format!(
-            "Directly observed '{}' prompt category ({} prompt(s) in session)",
+            "Inferred '{}' prompt category from keywords ({} prompt(s) in session)",
             task_cat,
             evs.len()
         );
@@ -357,7 +410,7 @@ fn detect_recurring_workflows(
             provider: provider.to_string(),
             timestamp,
             evidence_strength: if evs.len() >= 2 { 0.75 } else { 0.60 },
-            basis: ObservationBasis::DirectlyObserved.as_str().to_string(),
+            basis: ObservationBasis::Inferred.as_str().to_string(),
             supporting_event_ids,
             summary,
         });

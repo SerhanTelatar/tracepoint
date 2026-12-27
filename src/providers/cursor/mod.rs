@@ -19,14 +19,15 @@ use crate::database::models::{CanonicalToolCategory, EventOutcome, NormalizedEve
 use crate::ingestion::deduplication::compute_exact_dedup_key;
 use crate::ingestion::envelope::{EventEnvelope, CANONICAL_ENVELOPE_VERSION};
 use crate::privacy::{
-    canonical_category_for_command_family, classify_error_transient,
-    classify_file_group_transient, classify_shell_command_transient, hash_project_id,
+    classify_error_transient,
+    classify_file_group_transient, hash_project_id,
     hash_session_id, hash_turn_id, sanitize_metadata_map,
 };
 use crate::providers::capabilities::{
     EventSupport, ProviderCapabilities, StdoutContract, SupportStatus,
 };
 use crate::providers::common::{
+    attach_shell_signals,
     attach_prompt_signals, binary_in_path, create_config_backup, extract_binary_from_command,
     format_ingest_command, is_managed_command, normalize_rfc3339_or_now, read_json_object_safe,
     write_json_atomically,
@@ -134,9 +135,7 @@ impl CursorAdapter {
             }
             "beforeShellExecution" => {
                 let cat = if let Some(cmd) = payload.command.as_deref() {
-                    let fam = classify_shell_command_transient(cmd);
-                    event_meta.insert("command_family".to_string(), Value::String(fam.to_string()));
-                    canonical_category_for_command_family(fam)
+                    attach_shell_signals(cmd, &mut event_meta)
                 } else {
                     CanonicalToolCategory::ShellExecution
                 };
@@ -146,9 +145,7 @@ impl CursorAdapter {
             }
             "afterShellExecution" => {
                 let cat = if let Some(cmd) = payload.command.as_deref() {
-                    let fam = classify_shell_command_transient(cmd);
-                    event_meta.insert("command_family".to_string(), Value::String(fam.to_string()));
-                    canonical_category_for_command_family(fam)
+                    attach_shell_signals(cmd, &mut event_meta)
                 } else {
                     CanonicalToolCategory::ShellExecution
                 };

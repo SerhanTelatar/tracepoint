@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use crate::config::{AppConfig, TracepointPaths};
 use crate::database::models::{OpportunityRecord, PatternRecord};
 use crate::database::Database;
-use crate::opportunities::MARKET_DEMAND_NOTICE;
+use crate::opportunities::{list_visible_opportunities, MARKET_DEMAND_NOTICE};
+use crate::patterns::aggregate_patterns;
 
 #[derive(Debug, Clone)]
 pub struct GeneratedReport {
@@ -21,7 +22,7 @@ pub struct GeneratedReport {
 /// Generates a Markdown report covering `[now - days, now]`.
 pub fn generate_weekly_report(
     db: &Database,
-    _config: &AppConfig,
+    config: &AppConfig,
     now: DateTime<Utc>,
     days: i64,
 ) -> Result<String> {
@@ -31,7 +32,7 @@ pub fn generate_weekly_report(
     let sessions = db.list_sessions(Some(&since_str))?;
     let events = db.list_events(Some(&since_str))?;
     let all_patterns = db.list_patterns(true)?;
-    let opportunities = db.list_opportunities(None)?;
+    let opportunities = list_visible_opportunities(db, &config.opportunities, None)?;
 
     let active_projects: BTreeSet<&str> = sessions
         .iter()
@@ -63,10 +64,18 @@ pub fn generate_weekly_report(
         }
     }
 
-    let window_patterns: Vec<&PatternRecord> = all_patterns
+    let window = patterns_in_window(db, config, &all_patterns, &since_str, &now.to_rfc3339())?;
+    let window_patterns: Vec<&PatternRecord> = window.iter().collect();
+    let window_sessions: BTreeMap<&str, usize> = window
         .iter()
-        .filter(|p| p.last_observed >= since_str)
+        .map(|p| (p.id.as_str(), p.distinct_sessions))
         .collect();
+    let sessions_in_window = |opp: &OpportunityRecord| -> usize {
+        opp.related_pattern_ids
+            .iter()
+            .filter_map(|id| window_sessions.get(id.as_str()))
+            .sum()
+    };
 
     let friction_patterns: Vec<&PatternRecord> = window_patterns
         .iter()
@@ -114,7 +123,7 @@ pub fn generate_weekly_report(
 
     let active_opportunities: Vec<&OpportunityRecord> = opportunities
         .iter()
-        .filter(|o| o.status != "dismissed")
+        .filter(|o| o.status != "dismissed" && sessions_in_window(o) > 0)
         .take(3)
         .collect();
 
@@ -297,11 +306,11 @@ pub fn generate_weekly_report(
                     ev.personal_workflow_benefit
                 );
             }
-            let _ = writeln!(md, "- **Supporting evidence:** {}", ev.supporting_evidence);
+            let _ = writeln!(md, "- **Supporting evidence (all time):** {}", ev.supporting_evidence);
             let _ = writeln!(
                 md,
-                "- **Frequency:** {} observation(s) across {} session(s), {} day(s), and {} project(s)",
-                ev.observation_count, ev.session_count, ev.day_count, ev.project_count
+                "- **Frequency:** {} session(s) in this window; all time: {} observation(s) across {} session(s), {} day(s), and {} project(s)",
+                sessions_in_window(opp), ev.observation_count, ev.session_count, ev.day_count, ev.project_count
             );
             let _ = writeln!(md, "- **Confidence:** {}", opp.confidence);
             let _ = writeln!(md, "- **Why it might matter:** {}", ev.why_worth_solving);
@@ -366,6 +375,37 @@ pub fn generate_weekly_report(
     }
 
     Ok(md)
+}
+
+/// Recounts patterns from the observations inside the window. Whether a pattern
+/// is noise, and how confident Tracepoint is in it, still rests on all evidence.
+fn patterns_in_window(
+    db: &Database,
+    config: &AppConfig,
+    all_time: &[PatternRecord],
+    since: &str,
+    until: &str,
+) -> Result<Vec<PatternRecord>> {
+    let mut observations = db.list_observations(Some(since))?;
+    observations.retain(|o| o.timestamp.as_str() <= until);
+    let lifetime: BTreeMap<&str, &PatternRecord> =
+        all_time.iter().map(|p| (p.id.as_str(), p)).collect();
+
+    let mut patterns = aggregate_patterns(&observations, &config.opportunities);
+    for pattern in &mut patterns {
+        let Some(all) = lifetime.get(pattern.id.as_str()) else {
+            continue;
+        };
+        pattern.scope_classification = all.scope_classification.clone();
+        pattern.confidence = all.confidence.clone();
+        pattern.is_noise = all.is_noise;
+        pattern.noise_reason = all.noise_reason.clone();
+        pattern.evidence_summary = format!(
+            "{} All time: {} session(s) over {} day(s).",
+            pattern.evidence_summary, all.distinct_sessions, all.distinct_days
+        );
+    }
+    Ok(patterns)
 }
 
 fn format_provider_counts(counts: &BTreeMap<String, usize>) -> String {

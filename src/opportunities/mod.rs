@@ -9,6 +9,7 @@
 use anyhow::Result;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::config::{hex_encode, OpportunityThresholdConfig};
@@ -89,6 +90,28 @@ pub fn evaluate_opportunities(
     Ok(evaluated)
 }
 
+/// Opportunities worth showing: a suggestion whose pattern no longer qualifies
+/// (for example one produced by a superseded rule) stays stored but is left out.
+/// Anything the developer has acted on is always kept.
+pub fn list_visible_opportunities(
+    db: &Database,
+    thresholds: &OpportunityThresholdConfig,
+    status_filter: Option<&str>,
+) -> Result<Vec<OpportunityRecord>> {
+    let qualifying: BTreeSet<String> = db
+        .list_patterns(false)?
+        .into_iter()
+        .filter(|p| qualifies_for_opportunity(p, thresholds))
+        .map(|p| p.id)
+        .collect();
+    let mut opportunities = db.list_opportunities(status_filter)?;
+    opportunities.retain(|o| {
+        o.status != OpportunityStatus::Suggested.as_str()
+            || o.related_pattern_ids.iter().any(|id| qualifying.contains(id))
+    });
+    Ok(opportunities)
+}
+
 /// Checks whether a pattern meets evidence thresholds for a tool/opportunity proposal.
 pub fn qualifies_for_opportunity(
     pattern: &PatternRecord,
@@ -98,6 +121,15 @@ pub fn qualifies_for_opportunity(
         return false;
     }
     if pattern.observation_type == "api_turn_failure" {
+        return false;
+    }
+    // Words in a prompt say what it mentions, not what was done. They are context,
+    // not evidence of repeated work: neither a prompt category nor a subject
+    // without a recognized action (`work_*`) justifies a tool.
+    if pattern.category.starts_with("task:")
+        || (pattern.observation_type == "recurring_task_intent"
+            && pattern.category.starts_with("work_"))
+    {
         return false;
     }
     if pattern.observation_count < thresholds.min_observations

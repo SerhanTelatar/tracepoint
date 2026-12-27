@@ -8,6 +8,8 @@
 //!   reconstructed.
 //! - Final metadata guard inspects every key/value before SQLite insertion.
 
+pub mod actions;
+
 use regex_lite::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -348,7 +350,7 @@ fn detect_task_action(text: &str) -> &'static str {
     let mut best = "unknown";
     let mut best_score = 0usize;
     for (action, keywords) in rules {
-        let score = keywords.iter().filter(|kw| text.contains(**kw)).count();
+        let score = keywords.iter().filter(|kw| mentions(text, kw)).count();
         if score > best_score {
             best_score = score;
             best = *action;
@@ -465,7 +467,7 @@ fn detect_task_subject(text: &str) -> &'static str {
     let mut best = "general";
     let mut best_score = 0usize;
     for (subject, keywords) in rules {
-        let score = keywords.iter().filter(|kw| text.contains(**kw)).count();
+        let score = keywords.iter().filter(|kw| mentions(text, kw)).count();
         if score > best_score {
             best_score = score;
             best = *subject;
@@ -586,6 +588,31 @@ fn detect_correction_signal(text: &str) -> &'static str {
     "none"
 }
 
+/// Short terms that also occur inside, or at the start of, unrelated English and
+/// Turkish words (`ikinci`, `restore`, `bugün`), so they must stand alone.
+const WHOLE_WORD_TERMS: &[&str] = &[
+    "ci", "ui", "qa", "pr", "vs", "api", "rest", "sql", "etl", "env", "npm", "pip", "jwt", "k8s",
+    "mcp", "tls", "git", "css", "cors", "bug", "tsc", "auth",
+];
+
+/// Whether `text` mentions a keyword. A keyword matches at the start of a word, so
+/// suffixes still count (`deploy'u`, `testler`); terms in `WHOLE_WORD_TERMS` and
+/// keywords listed with a trailing space must match the whole word.
+fn mentions(text: &str, keyword: &str) -> bool {
+    let term = keyword.trim();
+    let whole = keyword.ends_with(' ') || WHOLE_WORD_TERMS.contains(&term);
+    let starts_with_word = term.chars().next().is_some_and(char::is_alphanumeric);
+    text.match_indices(term).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        if starts_with_word && before.is_some_and(char::is_alphanumeric) {
+            return false;
+        }
+        let rest = &text[at + term.len()..];
+        let ends = |s: &str| !s.chars().next().is_some_and(char::is_alphanumeric);
+        !whole || ends(rest) || rest.strip_prefix('s').is_some_and(ends)
+    })
+}
+
 fn detect_task_and_tags(text: &str) -> (&'static str, BTreeSet<&'static str>) {
     let rules: &[(&'static str, &[&str])] = &[
         (
@@ -695,7 +722,7 @@ fn detect_task_and_tags(text: &str) -> (&'static str, BTreeSet<&'static str>) {
     for (category, keywords) in rules {
         let mut score = 0usize;
         for kw in *keywords {
-            if text.contains(kw) {
+            if mentions(text, kw) {
                 score += 1;
             }
         }
@@ -842,95 +869,7 @@ pub fn classify_tool_name(tool_name: &str) -> &'static str {
 /// Classifies a shell command transiently into a closed command family without
 /// retaining any arguments, paths, flags, or environment variables.
 pub fn classify_shell_command_transient(command: &str) -> &'static str {
-    // Take only the leading command segment before pipes/chains, skipping leading env assignments.
-    let first_segment = command
-        .split(['\n', ';', '|'])
-        .next()
-        .unwrap_or("")
-        .split("&&")
-        .next()
-        .unwrap_or("")
-        .trim();
-
-    let mut tokens = first_segment
-        .split_whitespace()
-        .skip_while(|t| t.contains('=') && !t.starts_with('-'));
-
-    let bin_raw = tokens.next().unwrap_or("");
-    let bin = bin_raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(bin_raw)
-        .to_ascii_lowercase();
-    let sub1 = tokens.next().unwrap_or("").to_ascii_lowercase();
-    let sub2 = tokens.next().unwrap_or("").to_ascii_lowercase();
-
-    match bin.as_str() {
-        "cargo" => match sub1.as_str() {
-            "test" | "nextest" => "cargo_test",
-            "build" | "check" | "run" => "cargo_build",
-            "clippy" | "fmt" => "lint_format",
-            "add" | "update" | "fetch" | "install" => "package_manager",
-            _ => "cargo_other",
-        },
-        "npm" | "pnpm" | "yarn" | "bun" => match sub1.as_str() {
-            "test" => "js_test",
-            "build" => "js_build",
-            "install" | "ci" | "add" | "remove" | "update" => "package_manager",
-            "lint" | "format" => "lint_format",
-            "run" => match sub2.as_str() {
-                s if s.contains("test") => "js_test",
-                s if s.contains("build") || s.contains("typecheck") => "js_build",
-                s if s.contains("lint") || s.contains("fmt") || s.contains("format") => {
-                    "lint_format"
-                }
-                s if s.contains("migrat") => "db_migrate",
-                _ => "js_script",
-            },
-            _ => "js_script",
-        },
-        "npx" => match sub1.as_str() {
-            "jest" | "vitest" | "playwright" | "mocha" => "js_test",
-            "tsc" | "vite" | "next" | "webpack" => "js_build",
-            "eslint" | "prettier" | "biome" => "lint_format",
-            "prisma" => "db_migrate",
-            _ => "js_script",
-        },
-        "pytest" | "jest" | "vitest" | "rspec" | "phpunit" => "test_runner",
-        "python" | "python3" | "uv" | "poetry" => {
-            if first_segment.contains("pytest") || sub2 == "pytest" || sub2 == "unittest" {
-                "python_test"
-            } else if sub1 == "pip" || sub2 == "pip" || sub1 == "add" || sub1 == "install" {
-                "package_manager"
-            } else if first_segment.contains("ruff")
-                || first_segment.contains("mypy")
-                || first_segment.contains("flake8")
-                || first_segment.contains("black")
-            {
-                "lint_format"
-            } else {
-                "python_run"
-            }
-        }
-        "pip" | "pip3" | "brew" | "apt" | "apt-get" => "package_manager",
-        "go" => match sub1.as_str() {
-            "test" => "go_test",
-            "build" | "run" | "vet" => "go_build",
-            "mod" | "get" => "package_manager",
-            "fmt" => "lint_format",
-            _ => "go_other",
-        },
-        "git" => "git_ops",
-        "docker" | "docker-compose" | "podman" | "kubectl" | "helm" => "container_ops",
-        "make" | "just" | "cmake" | "ninja" | "gradle" | "mvn" => "build_tool",
-        "ruff" | "eslint" | "prettier" | "biome" | "rustfmt" | "gofmt" | "shellcheck" => {
-            "lint_format"
-        }
-        "psql" | "sqlite3" | "mysql" | "alembic" | "prisma" | "sqlx" | "diesel" => "db_migrate",
-        "curl" | "wget" | "http" => "http_client",
-        "rg" | "grep" | "find" | "fd" | "ls" | "cat" | "head" | "tail" | "wc" => "file_inspect",
-        _ => "shell_other",
-    }
+    actions::parse_shell_actions(command).family()
 }
 
 /// Classifies a file path transiently into a coarse extension/role group.
@@ -1101,6 +1040,9 @@ const ALLOWED_METADATA_KEYS: &[&str] = &[
     "intent_fingerprint",
     "length_bucket",
     "command_family",
+    "action_seq",
+    "action_last",
+    "skill_load",
     "file_group",
     "error_class",
     "tool_use_hash",
@@ -1120,6 +1062,19 @@ pub fn sanitize_metadata_map(input: Map<String, Value>) -> Map<String, Value> {
     let mut clean = Map::new();
     for (k, v) in input {
         if !ALLOWED_METADATA_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        // Longer than other values, so it is checked token by token against the vocabulary.
+        if k == "action_seq" {
+            if let Some(seq) = v.as_str().and_then(actions::sanitize_action_sequence) {
+                clean.insert(k, Value::String(seq));
+            }
+            continue;
+        }
+        if k == "skill_load" {
+            if let Some(name) = v.as_str().and_then(actions::tracepoint_skill_name) {
+                clean.insert(k, Value::String(name));
+            }
             continue;
         }
         match v {
