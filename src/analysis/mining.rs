@@ -447,6 +447,34 @@ impl Verdict {
     }
 }
 
+impl Impact {
+    /// What to do about the verdict. Always a suggestion: the comparison is
+    /// observational, so Tracepoint never removes a skill itself.
+    pub fn advice(&self) -> &'static str {
+        match self.verdict {
+            Verdict::Helps => "Keep the skill.",
+            Verdict::Worse => {
+                "Consider removing the skill, unless the work itself got harder in this period."
+            }
+            Verdict::NoEffect => {
+                "Simplify the skill first. If the next check still shows no effect, remove it."
+            }
+            Verdict::Unused if self.loaded.runs == 0 => {
+                "No run used the skill. Check that it is installed under this exact name, then rewrite its description to match how you ask for this work."
+            }
+            Verdict::Unused => {
+                "Rewrite the skill's description to match how you ask for this work. If it still goes unused, remove it."
+            }
+            Verdict::Insufficient => "Wait. There are too few runs to judge.",
+        }
+    }
+
+    /// Whether the advice can end in removing the skill.
+    pub fn may_remove(&self) -> bool {
+        matches!(self.verdict, Verdict::Worse | Verdict::NoEffect | Verdict::Unused)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Impact {
     pub verdict: Verdict,
@@ -749,7 +777,9 @@ mod tests {
     fn worse_when_runs_with_the_skill_fail_more() {
         let before: Vec<Trace> = (0..5).map(|i| run(i, 1, 2, false, "make_deploy")).collect();
         let after: Vec<Trace> = (0..5).map(|i| run(i, 100, 2, true, "make_deploy!")).collect();
-        assert_eq!(impact(&before, &after).verdict, Verdict::Worse);
+        let result = impact(&before, &after);
+        assert_eq!(result.verdict, Verdict::Worse);
+        assert!(result.may_remove() && result.advice().contains("removing"));
     }
 
     #[test]
@@ -758,6 +788,9 @@ mod tests {
         after.push(run(9, 100, 2, true, "make_deploy"));
         let result = impact(&[], &after);
         assert_eq!(result.verdict, Verdict::Unused);
+        assert!(result.advice().starts_with("Rewrite"));
+        after.pop();
+        assert!(impact(&[], &after).advice().starts_with("No run used the skill"));
         assert_eq!(result.not_loaded, 6);
     }
 

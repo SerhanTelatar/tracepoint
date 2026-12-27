@@ -14,7 +14,9 @@ use crate::database::Database;
 use crate::diagnostics::{run_doctor, CheckSeverity};
 use crate::ingestion::run_fail_open_ingest;
 use crate::logging;
-use crate::opportunities::{list_visible_opportunities, render_tool_blueprint, skill_name_for};
+use crate::opportunities::{
+    list_visible_opportunities, measure_adopted, render_tool_blueprint, skill_name_for,
+};
 use crate::privacy::contains_sensitive_material;
 use crate::providers::common::resolve_binary_path;
 use crate::providers::registry::ProviderRegistry;
@@ -1111,24 +1113,19 @@ fn cmd_adopt(db: &mut Database, config: &AppConfig, id: &str) -> Result<()> {
 
 fn cmd_impact(paths: &TracepointPaths, id: Option<&str>) -> Result<()> {
     let db = Database::open(&paths.db_file)?;
-    let mut adoptions = db.list_adoptions()?;
-    adoptions.retain(|a| id.is_none_or(|id| a.opportunity_id == id));
-    if adoptions.is_empty() {
+    let mut measured = measure_adopted(&db)?;
+    measured.retain(|(a, _)| id.is_none_or(|id| a.opportunity_id == id));
+    if measured.is_empty() {
         println!("Nothing adopted yet. Pick one with `tracepoint opportunities`, then run `tracepoint opportunities adopt <id>`.");
         return Ok(());
     }
-    let traces = mining::build_traces(&db.list_sessions(None)?, &db.list_events(None)?);
-    for adoption in adoptions {
-        let adopted_at = chrono::DateTime::parse_from_rfc3339(&adoption.adopted_at)?.timestamp();
-        let impact = mining::measure_impact(
-            &traces,
-            &adoption.actions,
-            &adoption.skill_name,
-            adopted_at,
-            &adoption.baseline,
-        );
+    for (adoption, impact) in measured {
         println!("{} ({})", adoption.skill_name, adoption.actions.join(" → "));
         println!("  Verdict: {}", impact.verdict.as_str());
+        println!("  Advice:  {}", impact.advice());
+        if impact.may_remove() {
+            println!("  If you remove it: tracepoint opportunities dismiss {}", adoption.opportunity_id);
+        }
         for (label, side) in [("With skill", &impact.loaded), ("Without", &impact.without)] {
             if side.runs == 0 {
                 println!("  {:<11} no runs", label);

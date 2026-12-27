@@ -7,15 +7,16 @@
 //! while always disclaiming: "External market demand has not been validated."
 
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use crate::analysis::mining::WorkflowEvidence;
+use crate::analysis::mining::{build_traces, measure_impact, Impact, WorkflowEvidence};
 use crate::config::{hex_encode, OpportunityThresholdConfig};
 use crate::database::models::{
-    ConfidenceLevel, OpportunityEvidence, OpportunityRecord, OpportunityStatus, PatternRecord,
+    AdoptionRecord, ConfidenceLevel, OpportunityEvidence, OpportunityRecord, OpportunityStatus,
+    PatternRecord,
 };
 use crate::database::Database;
 
@@ -112,6 +113,31 @@ pub fn list_visible_opportunities(
             || o.related_pattern_ids.iter().any(|id| qualifying.contains(id))
     });
     Ok(opportunities)
+}
+
+/// Measures every workflow that is still adopted. One dismissed since then is left
+/// out, so a skill the developer removed is not reported as unused.
+pub fn measure_adopted(db: &Database) -> Result<Vec<(AdoptionRecord, Impact)>> {
+    let mut adoptions = Vec::new();
+    for adoption in db.list_adoptions()? {
+        let status = db.get_opportunity(&adoption.opportunity_id)?.map(|o| o.status);
+        if status.as_deref() == Some(OpportunityStatus::Adopted.as_str()) {
+            adoptions.push(adoption);
+        }
+    }
+    if adoptions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let traces = build_traces(&db.list_sessions(None)?, &db.list_events(None)?);
+    adoptions
+        .into_iter()
+        .map(|a| {
+            let adopted_at = DateTime::parse_from_rfc3339(&a.adopted_at)?.timestamp();
+            let impact =
+                measure_impact(&traces, &a.actions, &a.skill_name, adopted_at, &a.baseline);
+            Ok((a, impact))
+        })
+        .collect()
 }
 
 /// Checks whether a pattern meets evidence thresholds for a tool/opportunity proposal.

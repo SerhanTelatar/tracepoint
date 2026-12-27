@@ -163,7 +163,8 @@ tracepoint opportunities dismiss <OPPORTUNITY_ID>
 
 # Before adding a skill for an observed workflow, record how it goes today
 tracepoint opportunities adopt <OPPORTUNITY_ID>
-# After a week or two, compare runs with the skill loaded and without it
+# After a week or two, compare runs with the skill loaded and without it, and get
+# advice to keep, simplify, or remove it (also in the weekly report)
 tracepoint impact
 ```
 

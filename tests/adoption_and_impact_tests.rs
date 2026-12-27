@@ -86,7 +86,9 @@ fn a_recurring_workflow_is_suggested_adopted_and_measured() {
 
     assert!(tracepoint(&home, &["impact"]).contains("Nothing adopted yet"));
     assert!(tracepoint(&home, &["opportunities", "adopt", &id]).contains("baseline of 6 run(s)"));
-    assert!(tracepoint(&home, &["impact"]).contains("Verdict: insufficient"));
+    let early = tracepoint(&home, &["impact"]);
+    assert!(early.contains("Verdict: insufficient"));
+    assert!(early.contains("Advice:  Wait."));
 
     {
         let mut db = Database::open(&db_path).unwrap();
@@ -104,7 +106,21 @@ fn a_recurring_workflow_is_suggested_adopted_and_measured() {
     assert!(impact.contains("5 run(s) | median 3 steps"), "{}", impact);
     assert!(impact.contains("6 run(s) | median 13 steps"), "{}", impact);
 
+    assert!(impact.contains("Advice:  Keep the skill."), "{}", impact);
+    assert!(!impact.contains("If you remove it"), "{}", impact);
+
+    let report = tracepoint(&home, &["report", "weekly"]);
+    assert!(report.contains("### Adopted Skills"), "{}", report);
+    assert!(report.contains("**Advice:** Keep the skill."), "{}", report);
+    // An adopted workflow is no longer proposed as something to build.
+    assert!(!report.contains(&format!("tracepoint blueprint {}", id)), "{}", report);
+
     // Adopting again must not replace the baseline with later runs.
     assert!(tracepoint(&home, &["opportunities", "adopt", &id]).contains("original baseline is kept"));
     assert!(tracepoint(&home, &["opportunities", "--status", "adopted"]).contains(&id));
+
+    // A removed skill is no longer tracked.
+    tracepoint(&home, &["opportunities", "dismiss", &id]);
+    assert!(tracepoint(&home, &["impact"]).contains("Nothing adopted yet"));
+    assert!(!tracepoint(&home, &["report", "weekly"]).contains("Adopted Skills"));
 }

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{AppConfig, TracepointPaths};
 use crate::database::models::{OpportunityRecord, PatternRecord};
 use crate::database::Database;
-use crate::opportunities::{list_visible_opportunities, MARKET_DEMAND_NOTICE};
+use crate::opportunities::{list_visible_opportunities, measure_adopted, MARKET_DEMAND_NOTICE};
 use crate::patterns::aggregate_patterns;
 
 #[derive(Debug, Clone)]
@@ -125,7 +125,10 @@ pub fn generate_weekly_report(
 
     let active_opportunities: Vec<&OpportunityRecord> = opportunities
         .iter()
-        .filter(|o| o.status != "dismissed" && sessions_in_window(o) > 0)
+        // An adopted workflow already has its skill; its effect is reported instead.
+        .filter(|o| {
+            !matches!(o.status.as_str(), "dismissed" | "adopted") && sessions_in_window(o) > 0
+        })
         .take(3)
         .collect();
 
@@ -333,6 +336,37 @@ pub fn generate_weekly_report(
                 opp.id
             );
         }
+    }
+
+    let adopted = measure_adopted(db)?;
+    if !adopted.is_empty() {
+        let _ = writeln!(md, "### Adopted Skills\n");
+        for (adoption, impact) in &adopted {
+            let _ = writeln!(
+                md,
+                "- **`{}`** ({}) — verdict: `{}`",
+                adoption.skill_name,
+                adoption.actions.join(" → "),
+                impact.verdict.as_str()
+            );
+            let _ = writeln!(md, "  - **Advice:** {}", impact.advice());
+            let _ = writeln!(
+                md,
+                "  - **Evidence:** {} run(s) with the skill, {} without; {} run(s) since adoption did not load it",
+                impact.loaded.runs, impact.without.runs, impact.not_loaded
+            );
+            if impact.may_remove() {
+                let _ = writeln!(
+                    md,
+                    "  - **If you remove it:** `tracepoint opportunities dismiss {}`",
+                    adoption.opportunity_id
+                );
+            }
+        }
+        let _ = writeln!(
+            md,
+            "\n*Measured since adoption, not only in this window. This compares observed runs and proves no cause. Details: `tracepoint impact`.*\n"
+        );
     }
 
     // 5. Things to Ignore

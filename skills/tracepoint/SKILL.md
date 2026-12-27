@@ -66,7 +66,7 @@ If the blueprint has an **Observed Steps** section, its effect can be measured. 
 1. Run `tracepoint opportunities adopt <OPPORTUNITY_ID>`. It records how the workflow goes today; that baseline cannot be recovered later.
 2. Read the project's scripts and docs, and ask the developer, until you know the exact procedure. The blueprint holds only action names.
 3. Write the skill under the exact name the blueprint gives (`tp-<id>`). Tracepoint recognizes no other name.
-4. After a week or two, run `tracepoint impact`. Report the verdict as it stands: `insufficient` means there is no result yet, and `unused` usually means the description does not match how the developer asks. It is a comparison of observed runs, not proof of time saved.
+4. After a week or two, run `tracepoint impact`. Report the verdict and its advice as they stand: `insufficient` means there is no result yet, and `unused` usually means the description does not match how the developer asks. It is a comparison of observed runs, not proof of time saved. Never remove a skill without the developer's approval; once it is removed, run `tracepoint opportunities dismiss <OPPORTUNITY_ID>` to stop tracking it.
 
 For any other approved blueprint:
 1. Build the smallest working version of the recommended tool, skill, or automation.
